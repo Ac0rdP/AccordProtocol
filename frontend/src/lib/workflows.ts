@@ -1,3 +1,5 @@
+import type { Proposal } from "../types/accord";
+
 export type WebhookTargetType = "zapier" | "generic";
 
 export type WorkflowTriggerEvent =
@@ -144,6 +146,31 @@ export async function deleteWorkflowWebhook(
   if (!res.ok) {
     throw new Error(`Failed to delete webhook (${res.status})`);
   }
+}
+
+export type OwnerInvolvement = "proposer" | "approver" | "both";
+
+/**
+ * #1240 — open proposals where the departing owner is the proposer and/or
+ * an approver. Each matching proposal is returned exactly once, even when
+ * both roles apply (involvement is reported as "both" in that case).
+ */
+export function getOpenProposalsForDepartingOwner(
+  proposals: Proposal[],
+  departingAddress: string,
+): Array<{ proposal: Proposal; involvement: OwnerInvolvement }> {
+  const results: Array<{ proposal: Proposal; involvement: OwnerInvolvement }> = [];
+  for (const proposal of proposals) {
+    if (proposal.status !== "pending") continue;
+    const isProposer = proposal.proposer === departingAddress;
+    const isApprover = proposal.approverAddresses.includes(departingAddress);
+    if (!isProposer && !isApprover) continue;
+    results.push({
+      proposal,
+      involvement: isProposer && isApprover ? "both" : isProposer ? "proposer" : "approver",
+    });
+  }
+  return results;
 }
 
 export async function testWorkflowWebhook(
