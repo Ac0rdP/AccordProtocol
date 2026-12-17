@@ -6,13 +6,19 @@
 export {
   AccordClient,
   PROPOSAL_REVIEW_BUNDLE_VERSION,
+  assertConsistentLedger,
+  canonicalProposalReviewBundle,
+  diffProposalReviewBundles,
   parseProposalReviewBundle,
+  proposalReviewBundleDigest,
   serializeProposalReviewBundle,
 } from "./client.js";
 export type {
   AccordClientConfig,
   ProposalReviewBundle,
   ProposalReviewBundleInput,
+  ReviewBundleDiff,
+  ReviewBundleFieldChange,
 } from "./client.js";
 
 export * from "./types.js";
