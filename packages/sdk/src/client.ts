@@ -1033,3 +1033,92 @@ function scValToRecurringPaymentList(scVal: xdr.ScVal): RecurringPayment[] {
   }
   return scVal.vec()!.map(scValToRecurringPayment);
 }
+
+// ─── Offline proposal review bundle (#1249) ─────────────────────────────────
+// Pure serialization helpers. A bundle is untrusted historical data: parsing
+// one never performs network I/O, signing, or any wallet action.
+
+export const PROPOSAL_REVIEW_BUNDLE_VERSION = 1;
+
+export interface ProposalReviewBundleInput {
+  network: string;
+  treasury: string;
+  ledger: bigint | number | string;
+  proposal: Proposal;
+  approvals: Array<{ approver: string; weight: bigint | number | string }>;
+}
+
+export interface ProposalReviewBundle {
+  version: number;
+  network: string;
+  treasury: string;
+  /** Large integers are preserved as decimal strings. */
+  ledger: string;
+  proposal: Record<string, string | number | null>;
+  approvals: Array<{ approver: string; weight: string }>;
+}
+
+function intToString(value: bigint | number | string, field: string): string {
+  const s = typeof value === "string" ? value.trim() : String(value);
+  if (!/^-?\d+$/.test(s)) {
+    throw new AccordValidationError(`${field} must be an integer`);
+  }
+  return s;
+}
+
+export function serializeProposalReviewBundle(input: ProposalReviewBundleInput): string {
+  const p = input.proposal;
+  const bundle: ProposalReviewBundle = {
+    version: PROPOSAL_REVIEW_BUNDLE_VERSION,
+    network: input.network,
+    treasury: input.treasury,
+    ledger: intToString(input.ledger, "ledger"),
+    proposal: {
+      id: p.id.toString(),
+      proposer: p.proposer,
+      description: p.description,
+      deadline: p.deadline.toString(),
+      approvals: p.approvals,
+      approval_weight: p.approval_weight,
+      status: String(p.status),
+      kind: typeof p.kind === "string" ? p.kind : JSON.stringify(p.kind, (_k, v) => (typeof v === "bigint" ? v.toString() : v)),
+      ready_at: p.ready_at.toString(),
+      quorum_weight: p.quorum_weight,
+      category: String(p.category),
+      attachment_hash: p.attachment_hash,
+    },
+    approvals: input.approvals.map((a) => ({
+      approver: a.approver,
+      weight: intToString(a.weight, "approval weight"),
+    })),
+  };
+  return JSON.stringify(bundle);
+}
+
+/** Parses a bundle; rejects malformed input and unsupported versions. */
+export function parseProposalReviewBundle(raw: string): ProposalReviewBundle {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new AccordValidationError("Review bundle is not valid JSON");
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new AccordValidationError("Review bundle must be an object");
+  }
+  const b = data as Partial<ProposalReviewBundle>;
+  if (b.version !== PROPOSAL_REVIEW_BUNDLE_VERSION) {
+    throw new AccordValidationError(`Unsupported review bundle version: ${String(b.version)}`);
+  }
+  if (
+    typeof b.network !== "string" ||
+    typeof b.treasury !== "string" ||
+    typeof b.ledger !== "string" ||
+    typeof b.proposal !== "object" ||
+    b.proposal === null ||
+    !Array.isArray(b.approvals)
+  ) {
+    throw new AccordValidationError("Review bundle is missing required fields");
+  }
+  return b as ProposalReviewBundle;
+}
