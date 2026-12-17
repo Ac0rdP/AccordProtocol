@@ -1,3 +1,5 @@
+import type { Proposal, RecurringPayment, Role } from "../types/accord";
+
 export type WebhookTargetType = "zapier" | "generic";
 
 export type WorkflowTriggerEvent =
@@ -144,6 +146,146 @@ export async function deleteWorkflowWebhook(
   if (!res.ok) {
     throw new Error(`Failed to delete webhook (${res.status})`);
   }
+}
+
+export type OwnerInvolvement = "proposer" | "approver" | "both";
+
+/**
+ * #1240 — open proposals where the departing owner is the proposer and/or
+ * an approver. Each matching proposal is returned exactly once, even when
+ * both roles apply (involvement is reported as "both" in that case).
+ */
+export function getOpenProposalsForDepartingOwner(
+  proposals: Proposal[],
+  departingAddress: string,
+): Array<{ proposal: Proposal; involvement: OwnerInvolvement }> {
+  const results: Array<{ proposal: Proposal; involvement: OwnerInvolvement }> = [];
+  for (const proposal of proposals) {
+    if (proposal.status !== "pending") continue;
+    const isProposer = proposal.proposer === departingAddress;
+    const isApprover = proposal.approverAddresses.includes(departingAddress);
+    if (!isProposer && !isApprover) continue;
+    results.push({
+      proposal,
+      involvement: isProposer && isApprover ? "both" : isProposer ? "proposer" : "approver",
+    });
+  }
+  return results;
+}
+
+export type HandoverTask = {
+  id: string;
+  label: string;
+  ownerAddress?: string;
+  dueDate?: string;
+  done: boolean;
+};
+
+export type HandoverChecklist = {
+  treasuryId: string;
+  departingAddress: string;
+  targetDate: string;
+  tasks: HandoverTask[];
+};
+
+/**
+ * #1244 — attach an owner and due date to a handover task. Returns a
+ * warning (not an error — the checklist is still saved) when the task is
+ * assigned to the departing owner, since that assignee won't be around to
+ * finish it.
+ */
+export function assignHandoverTask(
+  checklist: HandoverChecklist,
+  taskId: string,
+  assignee: { ownerAddress: string; dueDate: string },
+): { checklist: HandoverChecklist; warning?: string } {
+  const tasks = checklist.tasks.map((task) =>
+    task.id === taskId
+      ? { ...task, ownerAddress: assignee.ownerAddress, dueDate: assignee.dueDate }
+      : task,
+  );
+  const warning =
+    assignee.ownerAddress === checklist.departingAddress
+      ? "This task is assigned to the departing owner."
+      : undefined;
+  return { checklist: { ...checklist, tasks }, warning };
+}
+
+/** #1244 — an unfinished task past its due date. */
+export function isHandoverTaskOverdue(task: HandoverTask, now: Date = new Date()): boolean {
+  if (task.done || !task.dueDate) return false;
+  return new Date(task.dueDate).getTime() < now.getTime();
+}
+
+export type RecurringInvolvement = "creator" | "recipient";
+
+/**
+ * #1243 — recurring payment schedules created by, or paying, the departing
+ * address. An unresolvable creator/recipient is simply omitted rather than
+ * guessed, so "unknown creator" is never confused with "no matches".
+ */
+export function getRecurringPaymentsForDepartingOwner(
+  schedules: RecurringPayment[],
+  departingAddress: string,
+): Array<{ schedule: RecurringPayment; involvement: RecurringInvolvement }> {
+  const results: Array<{ schedule: RecurringPayment; involvement: RecurringInvolvement }> = [];
+  for (const schedule of schedules) {
+    if (schedule.status !== "active" && schedule.status !== "paused") continue;
+    if (schedule.proposer === departingAddress) {
+      results.push({ schedule, involvement: "creator" });
+    } else if (schedule.recipient === departingAddress) {
+      results.push({ schedule, involvement: "recipient" });
+    }
+  }
+  return results;
+}
+
+export type HandoverStep =
+  | { type: "add_owner"; address: string; weight: number }
+  | { type: "grant_role"; address: string; role: Role }
+  | { type: "change_threshold"; threshold: number }
+  | { type: "remove_owner"; address: string };
+
+export type HandoverPlanResult = {
+  valid: boolean;
+  error?: string;
+};
+
+/**
+ * #1245 — simulate a sequence-replacement handover plan (add a successor,
+ * grant its role, adjust the threshold, remove the departing owner)
+ * without ever submitting anything on-chain. Rejects any plan where an
+ * intermediate step would leave the threshold unreachable given the
+ * owners' total weight at that point in the sequence.
+ */
+export function simulateHandoverPlan(
+  owners: Array<{ address: string; weight: number }>,
+  threshold: number,
+  steps: HandoverStep[],
+): HandoverPlanResult {
+  let currentOwners = owners.map((owner) => ({ ...owner }));
+  let currentThreshold = threshold;
+
+  for (const step of steps) {
+    if (step.type === "add_owner") {
+      currentOwners.push({ address: step.address, weight: step.weight });
+    } else if (step.type === "change_threshold") {
+      currentThreshold = step.threshold;
+    } else if (step.type === "remove_owner") {
+      currentOwners = currentOwners.filter((owner) => owner.address !== step.address);
+    }
+    // grant_role does not affect quorum weight.
+
+    const totalWeight = currentOwners.reduce((sum, owner) => sum + owner.weight, 0);
+    if (currentThreshold > totalWeight) {
+      return {
+        valid: false,
+        error: `Step "${step.type}" leaves the threshold (${currentThreshold}) unreachable against total weight (${totalWeight}).`,
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 export async function testWorkflowWebhook(
