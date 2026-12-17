@@ -13,8 +13,11 @@ import { PageState } from "../components/PageState";
 import { EmptyState } from "../components/EmptyState";
 import { GovernanceHealthWidget } from "../components/GovernanceHealthWidget";
 import { EditableOwnerLabel } from "../components/EditableOwnerLabel";
-import { getOpenProposalsForDepartingOwner } from "../lib/workflows";
-import type { Owner, Proposal, Role } from "../types/accord";
+import {
+  getOpenProposalsForDepartingOwner,
+  getRecurringPaymentsForDepartingOwner,
+} from "../lib/workflows";
+import type { Owner, Proposal, RecurringPayment, Role } from "../types/accord";
 
 function OwnerLink({
   to,
@@ -79,27 +82,30 @@ type OwnersPageProps = {
   error?: string | null;
   onRetry?: () => void;
   /**
-   * Treasury handover (#1240): open proposals to check a departing owner's
-   * involvement against. Omit to keep the handover section hidden —
-   * existing callers are unaffected.
+   * Treasury handover (#1240, #1243): open proposals and recurring payment
+   * schedules to check a departing owner's involvement against. Omit to
+   * keep the handover section hidden — existing callers are unaffected.
    */
   openProposals?: Proposal[];
+  recurringPayments?: RecurringPayment[];
 };
 
 /**
- * #1240 — read-only summary of a departing owner's open proposal
- * involvement, for the handover checklist (#1239). Scoped to whatever
- * proposals the caller passes in — this never fetches or submits
- * anything itself.
+ * #1240 / #1243 — read-only summary of a departing owner's open
+ * governance and recurring-payment involvement, for the handover
+ * checklist (#1239). Scoped to whatever proposals/schedules the caller
+ * passes in — this never fetches or submits anything itself.
  */
 function OwnerHandoverSection({
   owners,
   ownerAddresses,
   openProposals,
+  recurringPayments,
 }: {
   owners: Owner[];
   ownerAddresses: string[];
   openProposals: Proposal[];
+  recurringPayments: RecurringPayment[];
 }) {
   const [departingAddress, setDepartingAddress] = useState("");
 
@@ -107,6 +113,9 @@ function OwnerHandoverSection({
 
   const involvedProposals = departingAddress
     ? getOpenProposalsForDepartingOwner(openProposals, departingAddress)
+    : [];
+  const involvedPayments = departingAddress
+    ? getRecurringPaymentsForDepartingOwner(recurringPayments, departingAddress)
     : [];
 
   return (
@@ -140,6 +149,23 @@ function OwnerHandoverSection({
                 {involvedProposals.map(({ proposal, involvement }) => (
                   <li key={proposal.id} className="flex items-center justify-between">
                     <span>#{proposal.id} — {proposal.description || proposal.kind}</span>
+                    <span className="text-xs text-zinc-500">{involvement}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div>
+            <p className="text-xs uppercase tracking-wide text-zinc-500 mb-1">
+              Recurring payments ({involvedPayments.length})
+            </p>
+            {involvedPayments.length === 0 ? (
+              <p className="text-xs text-zinc-500">No recurring schedules involve this owner.</p>
+            ) : (
+              <ul className="space-y-1">
+                {involvedPayments.map(({ schedule, involvement }) => (
+                  <li key={schedule.id} className="flex items-center justify-between">
+                    <span>#{schedule.id} — {schedule.amount} {schedule.token}</span>
                     <span className="text-xs text-zinc-500">{involvement}</span>
                   </li>
                 ))}
@@ -194,6 +220,7 @@ export function OwnersPage({
   error = null,
   onRetry,
   openProposals = [],
+  recurringPayments = [],
 }: OwnersPageProps) {
   const {
     weights: liveWeights,
@@ -690,6 +717,7 @@ export function OwnersPage({
         owners={owners}
         ownerAddresses={ownerAddresses}
         openProposals={openProposals}
+        recurringPayments={recurringPayments}
       />
 
       {weightModalOwner && (

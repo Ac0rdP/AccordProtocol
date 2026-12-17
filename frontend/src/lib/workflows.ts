@@ -1,4 +1,4 @@
-import type { Proposal } from "../types/accord";
+import type { Proposal, RecurringPayment } from "../types/accord";
 
 export type WebhookTargetType = "zapier" | "generic";
 
@@ -169,6 +169,29 @@ export function getOpenProposalsForDepartingOwner(
       proposal,
       involvement: isProposer && isApprover ? "both" : isProposer ? "proposer" : "approver",
     });
+  }
+  return results;
+}
+
+export type RecurringInvolvement = "creator" | "recipient";
+
+/**
+ * #1243 — recurring payment schedules created by, or paying, the departing
+ * address. An unresolvable creator/recipient is simply omitted rather than
+ * guessed, so "unknown creator" is never confused with "no matches".
+ */
+export function getRecurringPaymentsForDepartingOwner(
+  schedules: RecurringPayment[],
+  departingAddress: string,
+): Array<{ schedule: RecurringPayment; involvement: RecurringInvolvement }> {
+  const results: Array<{ schedule: RecurringPayment; involvement: RecurringInvolvement }> = [];
+  for (const schedule of schedules) {
+    if (schedule.status !== "active" && schedule.status !== "paused") continue;
+    if (schedule.proposer === departingAddress) {
+      results.push({ schedule, involvement: "creator" });
+    } else if (schedule.recipient === departingAddress) {
+      results.push({ schedule, involvement: "recipient" });
+    }
   }
   return results;
 }
