@@ -302,3 +302,37 @@ export function exportSanitizedHandoverChecklist(plan: HandoverPlan): SanitizedH
     })),
   };
 }
+
+export type DepartureChecklist = {
+  treasuryId: string;
+  outgoingAddress: string;
+  targetDate: string;
+};
+
+function departureChecklistKey(treasuryId: string, walletAddress: string): string {
+  return `accord.departure.${treasuryId}.${walletAddress}`;
+}
+
+/** #1239 — capture outgoing address, treasury and target date locally (never submitted). */
+export function saveDepartureChecklist(walletAddress: string, checklist: DepartureChecklist): void {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem(
+    departureChecklistKey(checklist.treasuryId, walletAddress),
+    JSON.stringify(checklist),
+  );
+}
+
+/** #1239 — reload the checklist for this treasury + wallet, so switching wallets reloads the right one. */
+export function loadDepartureChecklist(
+  treasuryId: string,
+  walletAddress: string,
+): DepartureChecklist | null {
+  if (typeof localStorage === "undefined") return null;
+  const raw = localStorage.getItem(departureChecklistKey(treasuryId, walletAddress));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as DepartureChecklist;
+  } catch {
+    return null;
+  }
+}
