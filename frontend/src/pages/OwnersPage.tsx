@@ -12,6 +12,7 @@ import { CreateWeightChangeProposalModal } from "../components/CreateWeightChang
 import { PageState } from "../components/PageState";
 import { EmptyState } from "../components/EmptyState";
 import { GovernanceHealthWidget } from "../components/GovernanceHealthWidget";
+import { GovernanceScenarioEditor } from "../components/GovernanceScenarioEditor";
 import { EditableOwnerLabel } from "../components/EditableOwnerLabel";
 import {
   getOpenProposalsForDepartingOwner,
@@ -377,6 +378,17 @@ export function OwnersPage({
           threshold={threshold}
           totalOwners={totalOwners}
           loading={weightsLoading && Object.keys(weights).length === 0}
+        />
+      )}
+
+      {owners.length > 0 && (
+        <GovernanceScenarioEditor
+          members={owners.map((owner) => ({
+            address: owner.fullAddress || owner.address,
+            weight: typeof owner.weight === "number" ? owner.weight : 1,
+            roles: owner.roles,
+          }))}
+          threshold={threshold}
         />
       )}
 
