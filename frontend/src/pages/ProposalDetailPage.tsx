@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Check, Link2 } from "lucide-react";
+import { Check, Link2, Printer } from "lucide-react";
 import { buildProposalShareUrl, parseProposalId } from "../lib/shareLinks";
 import { getTokenBalanceOf, getTreasuryTokenBalance } from "../lib/contract";
 import { previewProposalExecution, type ProposalExecutionDryRun } from "../lib/transactionPreview";
@@ -16,6 +16,8 @@ import { PageState } from "../components/PageState";
 import { FiatValue } from "../components/FiatValue";
 import { ProposalRiskPanel } from "../components/ProposalRiskPanel";
 import { ShareQrCode } from "../components/ShareQrCode";
+import { ProposalReviewSheet } from "../components/ProposalReviewSheet";
+import { latestLedger } from "../lib/latestLedger";
 import type { Proposal, ProposalEvent } from "../types/accord";
 import {
   getHistoricalWeightChangeEvents,
@@ -130,6 +132,8 @@ export function ProposalDetailPage({
       : "";
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
   const [copiedShareLink, setCopiedShareLink] = useState(false);
+  /** Set while the review sheet is being printed; the sheet is mounted only then. */
+  const [sheetCapturedAt, setSheetCapturedAt] = useState<Date | null>(null);
 
   const [events, setEvents] = useState<ProposalEvent[]>([]);
   const [loadingEvents, setLoadingEvents] = useState<boolean>(true);
@@ -270,6 +274,19 @@ export function ProposalDetailPage({
     return () => window.clearTimeout(timeout);
   }, [copiedShareLink]);
 
+  // Print the review sheet once it is mounted, and unmount it afterwards.
+  // Opens the browser print dialog only; no wallet or contract call.
+  useEffect(() => {
+    if (!sheetCapturedAt) return;
+    const done = () => setSheetCapturedAt(null);
+    window.addEventListener("afterprint", done);
+    const timer = window.setTimeout(() => window.print(), 0);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("afterprint", done);
+    };
+  }, [sheetCapturedAt]);
+
   const copyShareLink = async () => {
     if (!shareUrl) return;
     try {
@@ -348,6 +365,15 @@ export function ProposalDetailPage({
               <Link2 size={14} />
             )}
             {copiedShareLink ? "Copied" : "Copy link"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSheetCapturedAt(new Date())}
+            aria-label={`Print review sheet for proposal #${proposal.id}`}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-zinc-800 px-3 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-700 hover:text-white focus:outline-none focus:ring-2 focus:ring-zinc-400"
+          >
+            <Printer size={14} />
+            Print review sheet
           </button>
         </div>
       </div>
@@ -502,6 +528,16 @@ export function ProposalDetailPage({
 
       {proposal.status === "pending" && (
         <ProposalRiskPanel proposal={proposal} history={proposals} />
+      )}
+
+      {sheetCapturedAt && (
+        <div className="proposal-review-sheet-print hidden print:block">
+          <ProposalReviewSheet
+            proposal={proposal}
+            ledger={latestLedger(events)}
+            capturedAt={sheetCapturedAt}
+          />
+        </div>
       )}
 
       <ShareQrCode
