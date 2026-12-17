@@ -1,3 +1,5 @@
+import type { Delegation, Owner, Role } from "../types/accord";
+
 export type WebhookTargetType = "zapier" | "generic";
 
 export type WorkflowTriggerEvent =
@@ -335,4 +337,21 @@ export function loadDepartureChecklist(
   } catch {
     return null;
   }
+}
+
+/**
+ * #1241 — active incoming and outgoing delegations touching the departing
+ * address, with expiry dates. Already-expired or inactive delegations are
+ * excluded.
+ */
+export function getDelegationDependencies(
+  delegations: Delegation[],
+  departingAddress: string,
+  now: number = Math.floor(Date.now() / 1000),
+): { incoming: Delegation[]; outgoing: Delegation[] } {
+  const live = delegations.filter((d) => d.active && d.expiryTs > now);
+  return {
+    incoming: live.filter((d) => d.delegate === departingAddress),
+    outgoing: live.filter((d) => d.delegator === departingAddress),
+  };
 }
