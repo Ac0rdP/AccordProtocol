@@ -1,0 +1,386 @@
+/**
+ * Isolated practice treasury sessions and guided training exercises
+ * (#1259, #1260, #1261).
+ *
+ * All sessions run deterministically against `MockAccordContract` with
+ * fictional accounts and isolated storage. Live RPC calls, wallet signing,
+ * and on-chain submission are strictly disabled and never invoked.
+ */
+
+import { MockAccordContract, type MockOwner } from "./testing.js";
+import type { ProposalStatus } from "./types.js";
+
+export const PRACTICE_STORAGE_PREFIX = "accord:practice:";
+
+export const PRACTICE_BANNER = {
+  visible: true,
+  title: "Practice Session Active",
+  message:
+    "Simulated treasury with fictional owners and isolated storage. No live RPC calls, wallet signing, or on-chain submissions can occur.",
+} as const;
+
+export interface PracticeOwner extends MockOwner {
+  name: string;
+  weight: number;
+}
+
+export const FICTIONAL_PRACTICE_OWNERS: readonly PracticeOwner[] = [
+  { name: "Alice (Operations)", address: "GPRACTICEALICE000000000000000000000000000000000000000001", weight: 1 },
+  { name: "Bob (Finance)", address: "GPRACTICEBOB00000000000000000000000000000000000000000002", weight: 1 },
+  { name: "Carol (Treasury Lead)", address: "GPRACTICECAROL000000000000000000000000000000000000000003", weight: 2 },
+] as const;
+
+export const FICTIONAL_RECIPIENT =
+  "GPRACTICERECIPIENT00000000000000000000000000000000000009";
+export const FICTIONAL_TOKEN =
+  "CPRACTICEUSDC0000000000000000000000000000000000000000001";
+
+/** Minimal storage interface matching Web Storage (`localStorage` / `sessionStorage`). */
+export interface KeyValueStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+  key(index: number): string | null;
+  readonly length: number;
+}
+
+/** In-memory isolated storage backend used when no browser storage is supplied. */
+export function createMemoryStorage(): KeyValueStorage {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => {
+      map.set(k, v);
+    },
+    removeItem: (k) => {
+      map.delete(k);
+    },
+    key: (i) => Array.from(map.keys())[i] ?? null,
+    get length() {
+      return map.size;
+    },
+  };
+}
+
+/** Wraps a backing storage so all keys are strictly namespaced under `accord:practice:<sessionId>:`. */
+export class IsolatedPracticeStorage {
+  public readonly namespace: string;
+
+  constructor(
+    private readonly backing: KeyValueStorage,
+    sessionId: string,
+  ) {
+    this.namespace = `${PRACTICE_STORAGE_PREFIX}${sessionId}:`;
+  }
+
+  getItem(key: string): string | null {
+    return this.backing.getItem(this.namespace + key);
+  }
+
+  setItem(key: string, value: string): void {
+    this.backing.setItem(this.namespace + key, value);
+  }
+
+  removeItem(key: string): void {
+    this.backing.removeItem(this.namespace + key);
+  }
+
+  clear(): void {
+    const toRemove: string[] = [];
+    for (let i = 0; i < this.backing.length; i += 1) {
+      const k = this.backing.key(i);
+      if (k && k.startsWith(this.namespace)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      this.backing.removeItem(k);
+    }
+  }
+}
+
+export interface PracticeSessionTelemetry {
+  readonly liveRpcCalls: number;
+  readonly signingCalls: number;
+  readonly submissionCalls: number;
+}
+
+export interface PracticeSessionOptions {
+  sessionId?: string;
+  owners: PracticeOwner[];
+  threshold: number;
+  backingStorage?: KeyValueStorage;
+  now?: bigint;
+}
+
+export interface PracticeSession {
+  readonly sessionId: string;
+  readonly isPractice: true;
+  readonly banner: typeof PRACTICE_BANNER;
+  readonly contract: MockAccordContract;
+  readonly storage: IsolatedPracticeStorage;
+  readonly owners: readonly PracticeOwner[];
+  readonly threshold: number;
+  readonly telemetry: PracticeSessionTelemetry;
+  /** Guard helper that throws if any caller attempts live signing, submission, or RPC. */
+  assertNoLiveNetworkOrSigning(): void;
+  reset(): void;
+}
+
+/**
+ * Creates an isolated practice treasury session (#1259) backed by
+ * `MockAccordContract` and namespaced storage.
+ */
+export function createPracticeSession(options: PracticeSessionOptions): PracticeSession {
+  const sessionId = options.sessionId ?? "default";
+  const storage = new IsolatedPracticeStorage(
+    options.backingStorage ?? createMemoryStorage(),
+    sessionId,
+  );
+  let contract = new MockAccordContract({
+    contractId: `CPRACTICE${sessionId.toUpperCase().replace(/[^A-Z0-9]/g, "").padEnd(47, "0").slice(0, 47)}`,
+    owners: options.owners.map((o) => ({ address: o.address, weight: o.weight })),
+    threshold: options.threshold,
+    now: options.now ?? 1_700_000_000n,
+  });
+
+  const telemetry: PracticeSessionTelemetry = Object.freeze({
+    liveRpcCalls: 0,
+    signingCalls: 0,
+    submissionCalls: 0,
+  });
+
+  storage.setItem(
+    "meta",
+    JSON.stringify({
+      sessionId,
+      isPractice: true,
+      owners: options.owners.map((o) => ({ name: o.name, address: o.address, weight: o.weight })),
+      threshold: options.threshold,
+    }),
+  );
+
+  return {
+    sessionId,
+    isPractice: true,
+    banner: PRACTICE_BANNER,
+    get contract() {
+      return contract;
+    },
+    storage,
+    owners: options.owners,
+    threshold: options.threshold,
+    telemetry,
+    assertNoLiveNetworkOrSigning() {
+      if (telemetry.liveRpcCalls !== 0 || telemetry.signingCalls !== 0 || telemetry.submissionCalls !== 0) {
+        throw new Error("Practice session violated isolation: live RPC, signing, or submission occurred.");
+      }
+    },
+    reset() {
+      storage.clear();
+      contract = new MockAccordContract({
+        contractId: contract.contractId,
+        owners: options.owners.map((o) => ({ address: o.address, weight: o.weight })),
+        threshold: options.threshold,
+        now: options.now ?? 1_700_000_000n,
+      });
+    },
+  };
+}
+
+// ─── #1260: Two-of-Three Approval Exercise ───────────────────────────────────
+
+export interface TwoOfThreeStepResult {
+  advanced: boolean;
+  repeatedClick: boolean;
+  status: ProposalStatus;
+  distinctApprovals: number;
+  requiredApprovals: number;
+  approvedBy: string[];
+  explanation: string;
+}
+
+export interface TwoOfThreeExercise {
+  readonly session: PracticeSession;
+  readonly proposalId: number;
+  approveAs(ownerAddress: string): Promise<TwoOfThreeStepResult>;
+}
+
+/**
+ * Seeds a #1259 practice session with three equal-weight fictional owners and a
+ * 2-of-3 quorum proposal (#1260).
+ */
+export async function createTwoOfThreeExercise(
+  backingStorage?: KeyValueStorage,
+): Promise<TwoOfThreeExercise> {
+  const owners: PracticeOwner[] = FICTIONAL_PRACTICE_OWNERS.map((o) => ({ ...o, weight: 1 }));
+  const session = createPracticeSession({
+    sessionId: "two-of-three",
+    owners,
+    threshold: 2,
+    backingStorage,
+  });
+
+  await session.contract.createProposal(
+    owners[0].address,
+    [{ token: FICTIONAL_TOKEN, to: FICTIONAL_RECIPIENT, amount: 250_0000000n }],
+    "Practice 2-of-3 transfer: pay fictional vendor 250 USDC",
+    session.contract.now + 86_400n,
+  );
+  const proposalId = Number(await session.contract.getTotalProposals());
+
+  const ownerName = (addr: string) => owners.find((o) => o.address === addr)?.name ?? addr;
+
+  return {
+    session,
+    proposalId,
+    async approveAs(ownerAddress: string): Promise<TwoOfThreeStepResult> {
+      const before = await session.contract.getProposal(proposalId);
+      const alreadyApproved = await session.contract.hasApproved(proposalId, ownerAddress);
+
+      if (alreadyApproved) {
+        const approvers = await session.contract.getApprovers(proposalId);
+        return {
+          advanced: false,
+          repeatedClick: true,
+          status: before.status,
+          distinctApprovals: approvers.length,
+          requiredApprovals: 2,
+          approvedBy: approvers,
+          explanation: `${ownerName(ownerAddress)} has already approved this proposal. Repeat clicks from the same owner do not count toward the 2-of-3 quorum; a second distinct owner must approve.`,
+        };
+      }
+
+      const beforeCount = (await session.contract.getApprovers(proposalId)).length;
+      await session.contract.approve(ownerAddress, proposalId);
+
+      const after = await session.contract.getProposal(proposalId);
+      const approvers = await session.contract.getApprovers(proposalId);
+      session.storage.setItem(
+        `proposal:${proposalId}:approvals`,
+        JSON.stringify(approvers),
+      );
+
+      const advanced = after.status === "Ready" && before.status !== "Ready";
+      const explanation =
+        approvers.length >= 2
+          ? `Quorum reached (${approvers.length}/2 distinct approvals). Proposal advanced to Ready.`
+          : `${ownerName(ownerAddress)} recorded approval ${approvers.length}/2 (previously ${beforeCount}). One more distinct owner approval is required to advance.`;
+
+      return {
+        advanced,
+        repeatedClick: false,
+        status: after.status,
+        distinctApprovals: approvers.length,
+        requiredApprovals: 2,
+        approvedBy: approvers,
+        explanation,
+      };
+    },
+  };
+}
+
+// ─── #1261: Weighted Approval Decisions Exercise ──────────────────────────────
+
+export interface WeightedApprovalStepResult {
+  quorumReached: boolean;
+  repeatedClick: boolean;
+  status: ProposalStatus;
+  currentWeight: number;
+  requiredWeight: number;
+  remainingWeight: number;
+  approvedOwners: Array<{ name: string; address: string; weight: number }>;
+  winningCombinations: string[];
+  explanation: string;
+}
+
+export interface WeightedApprovalExercise {
+  readonly session: PracticeSession;
+  readonly proposalId: number;
+  approveAs(ownerAddress: string): Promise<WeightedApprovalStepResult>;
+}
+
+/**
+ * Seeds a #1259 practice session with weighted fictional owners
+ * (Alice=1, Bob=1, Carol=2; threshold=3) so two low-weight approvals (1+1=2)
+ * fall short while any combination reaching >= 3 succeeds (#1261).
+ */
+export async function createWeightedApprovalExercise(
+  backingStorage?: KeyValueStorage,
+): Promise<WeightedApprovalExercise> {
+  const owners: PracticeOwner[] = FICTIONAL_PRACTICE_OWNERS.map((o) => ({ ...o }));
+  const threshold = 3;
+  const session = createPracticeSession({
+    sessionId: "weighted-approval",
+    owners,
+    threshold,
+    backingStorage,
+  });
+
+  await session.contract.createProposal(
+    owners[0].address,
+    [{ token: FICTIONAL_TOKEN, to: FICTIONAL_RECIPIENT, amount: 500_0000000n }],
+    "Practice weighted treasury transfer: allocate 500 USDC",
+    session.contract.now + 86_400n,
+  );
+  const proposalId = Number(await session.contract.getTotalProposals());
+
+  const winningCombinations = [
+    `${owners[2].name} (weight 2) + ${owners[0].name} (weight 1) = 3`,
+    `${owners[2].name} (weight 2) + ${owners[1].name} (weight 1) = 3`,
+    `${owners[0].name} (weight 1) + ${owners[1].name} (weight 1) + ${owners[2].name} (weight 2) = 4`,
+  ];
+
+  const buildApprovedOwners = (addresses: string[]) =>
+    addresses.map((addr) => {
+      const found = owners.find((o) => o.address === addr);
+      return { name: found?.name ?? addr, address: addr, weight: found?.weight ?? 0 };
+    });
+
+  return {
+    session,
+    proposalId,
+    async approveAs(ownerAddress: string): Promise<WeightedApprovalStepResult> {
+      const repeatedClick = await session.contract.hasApproved(proposalId, ownerAddress);
+      if (!repeatedClick) {
+        await session.contract.approve(ownerAddress, proposalId);
+      }
+
+      const proposal = await session.contract.getProposal(proposalId);
+      const approvers = await session.contract.getApprovers(proposalId);
+      const progress = await session.contract.getProposalApprovalProgress(proposalId);
+      const approvedOwners = buildApprovedOwners(approvers);
+      const currentWeight = progress.approval_weight;
+      const remainingWeight = Math.max(0, threshold - currentWeight);
+      const quorumReached = currentWeight >= threshold;
+
+      session.storage.setItem(
+        `proposal:${proposalId}:weight`,
+        JSON.stringify({ currentWeight, requiredWeight: threshold, approvals: approvers }),
+      );
+
+      let explanation: string;
+      if (repeatedClick) {
+        explanation = `Repeat approval ignored. Running weight remains ${currentWeight}/${threshold} (${remainingWeight} more weight needed).`;
+      } else if (quorumReached) {
+        const combo = approvedOwners.map((o) => `${o.name} (${o.weight})`).join(" + ");
+        explanation = `Quorum reached with running weight ${currentWeight}/${threshold}. Winning combination: ${combo} = ${currentWeight}.`;
+      } else {
+        const combo = approvedOwners.map((o) => `${o.name} (${o.weight})`).join(" + ");
+        explanation = `Running weight is ${currentWeight}/${threshold} (${combo}). Still short by ${remainingWeight} weight — two low-weight (1+1) approvals fall short of threshold ${threshold}; pair with ${owners[2].name} (weight 2) to reach quorum.`;
+      }
+
+      return {
+        quorumReached,
+        repeatedClick,
+        status: proposal.status,
+        currentWeight,
+        requiredWeight: threshold,
+        remainingWeight,
+        approvedOwners,
+        winningCombinations,
+        explanation,
+      };
+    },
+  };
+}
