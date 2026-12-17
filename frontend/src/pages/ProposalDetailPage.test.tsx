@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, expect, test, vi, beforeEach } from "vitest";
 import type { Proposal, ProposalEvent } from "../types/accord";
@@ -246,5 +246,30 @@ describe("ProposalDetailPage", () => {
     expect(screen.getByText("GAPPRO...VER1")).toBeTruthy();
     expect(screen.getByText("GPROPO...SER1")).toBeTruthy();
   });
-});
 
+  test("prints a read-only review sheet without calling approve or execute", () => {
+    const onApprove = vi.fn();
+    const onExecute = vi.fn();
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      renderDetail({ onApprove, onExecute });
+      expect(screen.queryByTestId("proposal-review-sheet")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Print review sheet for proposal #1" }));
+      expect(screen.getByTestId("proposal-review-sheet")).toHaveTextContent("Historical snapshot");
+      act(() => {
+        vi.runAllTimers();
+      });
+      expect(print).toHaveBeenCalledTimes(1);
+      act(() => {
+        window.dispatchEvent(new Event("afterprint"));
+      });
+      expect(screen.queryByTestId("proposal-review-sheet")).not.toBeInTheDocument();
+      expect(onApprove).not.toHaveBeenCalled();
+      expect(onExecute).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      print.mockRestore();
+    }
+  });
+});
