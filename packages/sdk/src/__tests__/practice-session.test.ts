@@ -1,0 +1,114 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  createMemoryStorage,
+  createPracticeSession,
+  createTwoOfThreeExercise,
+  createWeightedApprovalExercise,
+  FICTIONAL_PRACTICE_OWNERS,
+  PRACTICE_BANNER,
+  PRACTICE_STORAGE_PREFIX,
+} from "../practice.js";
+
+describe("Isolated practice treasury session (#1259)", () => {
+  it("uses isolated prefixed storage, exposes a visible practice banner, and never calls live RPC or signing", () => {
+    const backing = createMemoryStorage();
+    backing.setItem("live:treasury", "real-state");
+
+    const fetchSpy = vi.fn(() => {
+      throw new Error("live RPC must never be called");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    try {
+      const session = createPracticeSession({
+        sessionId: "onboarding-1",
+        owners: [...FICTIONAL_PRACTICE_OWNERS],
+        threshold: 2,
+        backingStorage: backing,
+      });
+
+      expect(session.isPractice).toBe(true);
+      expect(session.banner.visible).toBe(true);
+      expect(session.banner.title).toBe(PRACTICE_BANNER.title);
+      expect(session.storage.namespace).toBe(`${PRACTICE_STORAGE_PREFIX}onboarding-1:`);
+      expect(session.telemetry).toEqual({
+        liveRpcCalls: 0,
+        signingCalls: 0,
+        submissionCalls: 0,
+      });
+      expect(() => session.assertNoLiveNetworkOrSigning()).not.toThrow();
+
+      // Resetting practice storage never disturbs live storage keys
+      session.reset();
+      expect(backing.getItem("live:treasury")).toBe("real-state");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("Two-of-three approval exercise (#1260)", () => {
+  it("advances only after two distinct approvals and explains why repeat clicks do not count", async () => {
+    const exercise = await createTwoOfThreeExercise();
+    const [alice, bob] = exercise.session.owners;
+
+    expect(exercise.session.owners).toHaveLength(3);
+
+    // First approval from Alice -> still Pending (1/2)
+    const step1 = await exercise.approveAs(alice.address);
+    expect(step1.advanced).toBe(false);
+    expect(step1.repeatedClick).toBe(false);
+    expect(step1.distinctApprovals).toBe(1);
+    expect(step1.status).toBe("Pending");
+
+    // Edge case: repeat click from Alice does NOT count and explains why
+    const repeat = await exercise.approveAs(alice.address);
+    expect(repeat.advanced).toBe(false);
+    expect(repeat.repeatedClick).toBe(true);
+    expect(repeat.distinctApprovals).toBe(1);
+    expect(repeat.status).toBe("Pending");
+    expect(repeat.explanation).toMatch(/already approved/i);
+    expect(repeat.explanation).toMatch(/repeat clicks.*do not count/i);
+
+    // Second distinct approval from Bob -> advances to Ready (2/2)
+    const step2 = await exercise.approveAs(bob.address);
+    expect(step2.advanced).toBe(true);
+    expect(step2.repeatedClick).toBe(false);
+    expect(step2.distinctApprovals).toBe(2);
+    expect(step2.status).toBe("Ready");
+    exercise.session.assertNoLiveNetworkOrSigning();
+  });
+});
+
+describe("Weighted approval exercise (#1261)", () => {
+  it("shows running weight when two low-weight approvals fall short and explains the winning combination", async () => {
+    const exercise = await createWeightedApprovalExercise();
+    const [alice, bob, carol] = exercise.session.owners;
+
+    // Alice (1) + Bob (1) = 2 < 3 -> falls short
+    const step1 = await exercise.approveAs(alice.address);
+    expect(step1.quorumReached).toBe(false);
+    expect(step1.currentWeight).toBe(1);
+    expect(step1.remainingWeight).toBe(2);
+
+    const step2 = await exercise.approveAs(bob.address);
+    expect(step2.quorumReached).toBe(false);
+    expect(step2.currentWeight).toBe(2);
+    expect(step2.requiredWeight).toBe(3);
+    expect(step2.remainingWeight).toBe(1);
+    expect(step2.status).toBe("Pending");
+    expect(step2.explanation).toMatch(/2\/3/);
+    expect(step2.explanation).toMatch(/fall short/i);
+    expect(step2.winningCombinations.length).toBeGreaterThan(0);
+
+    // Carol (weight 2) brings total weight to 4/3 -> quorum reached with winning explanation
+    const step3 = await exercise.approveAs(carol.address);
+    expect(step3.quorumReached).toBe(true);
+    expect(step3.currentWeight).toBe(4);
+    expect(step3.remainingWeight).toBe(0);
+    expect(step3.status).toBe("Ready");
+    expect(step3.explanation).toMatch(/Winning combination/i);
+    exercise.session.assertNoLiveNetworkOrSigning();
+  });
+});
