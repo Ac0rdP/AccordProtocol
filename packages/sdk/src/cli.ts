@@ -76,6 +76,8 @@ Commands:
                             --id=<proposal_id>
   query [target]            Query contract state: owners, threshold, proposal, or frozen
                             --id=<proposal_id> (for query proposal)
+  review-checksum <file>    Print the SHA-256 of a proposal review bundle file (integrity
+                            only, not authenticity). Reads the file; no RPC or wallet.
   help                      Show this help documentation
 
 Options:
@@ -156,6 +158,17 @@ export async function runCli(argv: string[], executor?: (cmd: string, args: Reco
         resultData = executor
           ? await executor("query", { target, id, ...options })
           : { action: "query", target, id, result: "ok" };
+        break;
+      }
+      case "review-checksum": {
+        const file = positional[1];
+        if (!file) throw new Error("Missing review bundle file path");
+        // Variable specifier: the SDK ships no Node typings, and this only runs under Node.
+        const fsModule = "node:fs/promises";
+        const { readFile } = (await import(fsModule)) as { readFile: (path: string, enc: "utf8") => Promise<string> };
+        const { proposalReviewBundleDigest } = await import("./client.js");
+        const digest = await proposalReviewBundleDigest(await readFile(file, "utf8"));
+        resultData = { action: "review-checksum", file, algorithm: "sha256", digest };
         break;
       }
       default:
