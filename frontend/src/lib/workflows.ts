@@ -355,3 +355,25 @@ export function getDelegationDependencies(
     outgoing: live.filter((d) => d.delegator === departingAddress),
   };
 }
+
+/**
+ * #1242 — remaining holders per role once the departing owner leaves, and
+ * the roles that would lose their last holder (flagged even when quorum
+ * stays reachable).
+ */
+export function previewRoleGaps(
+  owners: Owner[],
+  departingAddress: string,
+): { remaining: Partial<Record<Role, number>>; gaps: Role[] } {
+  const remaining: Partial<Record<Role, number>> = {};
+  const before = new Set<Role>();
+  for (const owner of owners) {
+    const leaving = (owner.fullAddress || owner.address) === departingAddress;
+    for (const role of owner.roles) {
+      before.add(role);
+      remaining[role] = (remaining[role] ?? 0) + (leaving ? 0 : 1);
+    }
+  }
+  const gaps = [...before].filter((role) => remaining[role] === 0);
+  return { remaining, gaps };
+}
