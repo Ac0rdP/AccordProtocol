@@ -173,6 +173,50 @@ export function getOpenProposalsForDepartingOwner(
   return results;
 }
 
+export type HandoverTask = {
+  id: string;
+  label: string;
+  ownerAddress?: string;
+  dueDate?: string;
+  done: boolean;
+};
+
+export type HandoverChecklist = {
+  treasuryId: string;
+  departingAddress: string;
+  targetDate: string;
+  tasks: HandoverTask[];
+};
+
+/**
+ * #1244 — attach an owner and due date to a handover task. Returns a
+ * warning (not an error — the checklist is still saved) when the task is
+ * assigned to the departing owner, since that assignee won't be around to
+ * finish it.
+ */
+export function assignHandoverTask(
+  checklist: HandoverChecklist,
+  taskId: string,
+  assignee: { ownerAddress: string; dueDate: string },
+): { checklist: HandoverChecklist; warning?: string } {
+  const tasks = checklist.tasks.map((task) =>
+    task.id === taskId
+      ? { ...task, ownerAddress: assignee.ownerAddress, dueDate: assignee.dueDate }
+      : task,
+  );
+  const warning =
+    assignee.ownerAddress === checklist.departingAddress
+      ? "This task is assigned to the departing owner."
+      : undefined;
+  return { checklist: { ...checklist, tasks }, warning };
+}
+
+/** #1244 — an unfinished task past its due date. */
+export function isHandoverTaskOverdue(task: HandoverTask, now: Date = new Date()): boolean {
+  if (task.done || !task.dueDate) return false;
+  return new Date(task.dueDate).getTime() < now.getTime();
+}
+
 export type RecurringInvolvement = "creator" | "recipient";
 
 /**
