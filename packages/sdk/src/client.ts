@@ -4,6 +4,7 @@
  * Simulation-based reads, address validation, full bigint precision.
  */
 
+import { snapshotFromProposal, type ProposalSnapshot } from "./review.js";
 import {
   Account,
   Contract,
@@ -214,6 +215,32 @@ export class AccordClient {
   public async getProposal(proposalId: bigint | number): Promise<Proposal> {
     const scVal = await this.simulateView("get_proposal", [u64ToScVal(proposalId)]);
     return scValToProposal(scVal);
+  }
+
+  /**
+   * Reads a proposal and records it as a historical snapshot at the current
+   * ledger, for offline review folders and `verifySnapshotAgainstLive`.
+   * Read-only: it never signs or submits.
+   */
+  public async captureProposalSnapshot(
+    proposalId: bigint | number,
+    opts: { approvers?: string[] } = {}
+  ): Promise<ProposalSnapshot> {
+    const proposal = await this.getProposal(proposalId);
+    let ledger: number;
+    try {
+      ledger = (await this.server.getLatestLedger()).sequence;
+    } catch (err: unknown) {
+      throw new AccordRpcError(
+        `Could not read the latest ledger: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    return snapshotFromProposal(proposal, {
+      contractId: this.contractId,
+      networkPassphrase: this.networkPassphrase,
+      ledger,
+      approvers: opts.approvers,
+    });
   }
 
   public async getProposalsPaged(offset: bigint | number, limit = 20): Promise<Proposal[]> {
