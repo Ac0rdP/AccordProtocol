@@ -3,8 +3,17 @@
  * Official TypeScript SDK for Accord Protocol Multisig Smart Contracts
  */
 
-export { AccordClient } from "./client.js";
-export type { AccordClientConfig } from "./client.js";
+export {
+  AccordClient,
+  PROPOSAL_REVIEW_BUNDLE_VERSION,
+  parseProposalReviewBundle,
+  serializeProposalReviewBundle,
+} from "./client.js";
+export type {
+  AccordClientConfig,
+  ProposalReviewBundle,
+  ProposalReviewBundleInput,
+} from "./client.js";
 
 export * from "./types.js";
 export * from "./errors.js";
