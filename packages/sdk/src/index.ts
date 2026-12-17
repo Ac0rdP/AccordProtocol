@@ -19,6 +19,8 @@ export * from "./codegen.js";
 export * from "./migration.js";
 export * from "./cookbook.js";
 export * from "./testing.js";
+export * from "./practice.js";
+export * from "./review-bundle.js";
 export * from "./release.js";
 export * from "./bundle-budget.js";
 export * from "./resilience.js";
