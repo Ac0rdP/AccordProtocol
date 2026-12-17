@@ -1,4 +1,4 @@
-import type { Proposal, RecurringPayment } from "../types/accord";
+import type { Proposal, RecurringPayment, Role } from "../types/accord";
 
 export type WebhookTargetType = "zapier" | "generic";
 
@@ -238,6 +238,54 @@ export function getRecurringPaymentsForDepartingOwner(
     }
   }
   return results;
+}
+
+export type HandoverStep =
+  | { type: "add_owner"; address: string; weight: number }
+  | { type: "grant_role"; address: string; role: Role }
+  | { type: "change_threshold"; threshold: number }
+  | { type: "remove_owner"; address: string };
+
+export type HandoverPlanResult = {
+  valid: boolean;
+  error?: string;
+};
+
+/**
+ * #1245 — simulate a sequence-replacement handover plan (add a successor,
+ * grant its role, adjust the threshold, remove the departing owner)
+ * without ever submitting anything on-chain. Rejects any plan where an
+ * intermediate step would leave the threshold unreachable given the
+ * owners' total weight at that point in the sequence.
+ */
+export function simulateHandoverPlan(
+  owners: Array<{ address: string; weight: number }>,
+  threshold: number,
+  steps: HandoverStep[],
+): HandoverPlanResult {
+  let currentOwners = owners.map((owner) => ({ ...owner }));
+  let currentThreshold = threshold;
+
+  for (const step of steps) {
+    if (step.type === "add_owner") {
+      currentOwners.push({ address: step.address, weight: step.weight });
+    } else if (step.type === "change_threshold") {
+      currentThreshold = step.threshold;
+    } else if (step.type === "remove_owner") {
+      currentOwners = currentOwners.filter((owner) => owner.address !== step.address);
+    }
+    // grant_role does not affect quorum weight.
+
+    const totalWeight = currentOwners.reduce((sum, owner) => sum + owner.weight, 0);
+    if (currentThreshold > totalWeight) {
+      return {
+        valid: false,
+        error: `Step "${step.type}" leaves the threshold (${currentThreshold}) unreachable against total weight (${totalWeight}).`,
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 export async function testWorkflowWebhook(
