@@ -444,3 +444,76 @@ export function exportSanitizedHandoverChecklist(plan: HandoverPlan): SanitizedH
     })),
   };
 }
+
+export type DepartureChecklist = {
+  treasuryId: string;
+  outgoingAddress: string;
+  targetDate: string;
+};
+
+function departureChecklistKey(treasuryId: string, walletAddress: string): string {
+  return `accord.departure.${treasuryId}.${walletAddress}`;
+}
+
+/** #1239 — capture outgoing address, treasury and target date locally (never submitted). */
+export function saveDepartureChecklist(walletAddress: string, checklist: DepartureChecklist): void {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem(
+    departureChecklistKey(checklist.treasuryId, walletAddress),
+    JSON.stringify(checklist),
+  );
+}
+
+/** #1239 — reload the checklist for this treasury + wallet, so switching wallets reloads the right one. */
+export function loadDepartureChecklist(
+  treasuryId: string,
+  walletAddress: string,
+): DepartureChecklist | null {
+  if (typeof localStorage === "undefined") return null;
+  const raw = localStorage.getItem(departureChecklistKey(treasuryId, walletAddress));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as DepartureChecklist;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * #1241 — active incoming and outgoing delegations touching the departing
+ * address, with expiry dates. Already-expired or inactive delegations are
+ * excluded.
+ */
+export function getDelegationDependencies(
+  delegations: Delegation[],
+  departingAddress: string,
+  now: number = Math.floor(Date.now() / 1000),
+): { incoming: Delegation[]; outgoing: Delegation[] } {
+  const live = delegations.filter((d) => d.active && d.expiryTs > now);
+  return {
+    incoming: live.filter((d) => d.delegate === departingAddress),
+    outgoing: live.filter((d) => d.delegator === departingAddress),
+  };
+}
+
+/**
+ * #1242 — remaining holders per role once the departing owner leaves, and
+ * the roles that would lose their last holder (flagged even when quorum
+ * stays reachable).
+ */
+export function previewRoleGaps(
+  owners: Owner[],
+  departingAddress: string,
+): { remaining: Partial<Record<Role, number>>; gaps: Role[] } {
+  const remaining: Partial<Record<Role, number>> = {};
+  const before = new Set<Role>();
+  for (const owner of owners) {
+    const leaving = (owner.fullAddress || owner.address) === departingAddress;
+    for (const role of owner.roles) {
+      before.add(role);
+      remaining[role] = (remaining[role] ?? 0) + (leaving ? 0 : 1);
+    }
+  }
+  const gaps = [...before].filter((role) => remaining[role] === 0);
+  return { remaining, gaps };
+}
