@@ -312,3 +312,135 @@ export async function testWorkflowWebhook(
   }
   return (await res.json()) as { eventType: string; dispatched: boolean };
 }
+
+// ─── Treasury handover (#1246, #1247, #1248) ────────────────────────────────
+// Pure helpers only: nothing here submits a governance change or touches a
+// wallet. Every function is scoped to a single treasury (`contractId`).
+
+export type HandoverMembership = Record<string, number>;
+
+export type HandoverTaskStatus = "open" | "done" | "blocked";
+
+export type HandoverTask = {
+  id: string;
+  title: string;
+  status: HandoverTaskStatus;
+  /** Public proposal id this task references, if any. */
+  proposalId?: number;
+  /** Private; never exported. */
+  privateNote?: string;
+  /** Local-only contact alias; never exported. */
+  contactAlias?: string;
+};
+
+export type HandoverPlan = {
+  network: string;
+  contractId: string;
+  /** Source membership and weights captured when the plan was previewed. */
+  sourceMembership: HandoverMembership;
+  tasks: HandoverTask[];
+};
+
+export type HandoverDiff = {
+  added: string[];
+  removed: string[];
+  weightChanged: Array<{ address: string; from: number; to: number }>;
+};
+
+export type StaleHandoverResult =
+  | { stale: false }
+  | { stale: true; reason: "treasury-mismatch" }
+  | { stale: true; reason: "membership-changed"; diff: HandoverDiff };
+
+/** Compares the plan's captured membership/weights with live state on reopen. */
+export function diffHandoverMembership(
+  source: HandoverMembership,
+  live: HandoverMembership,
+): HandoverDiff {
+  const added = Object.keys(live).filter((a) => !(a in source)).sort();
+  const removed = Object.keys(source).filter((a) => !(a in live)).sort();
+  const weightChanged = Object.keys(source)
+    .filter((a) => a in live && source[a] !== live[a])
+    .sort()
+    .map((address) => ({ address, from: source[address], to: live[address] }));
+  return { added, removed, weightChanged };
+}
+
+export function detectStaleHandoverPlan(
+  plan: HandoverPlan,
+  live: { contractId: string; membership: HandoverMembership },
+): StaleHandoverResult {
+  if (plan.contractId !== live.contractId) {
+    return { stale: true, reason: "treasury-mismatch" };
+  }
+  const diff = diffHandoverMembership(plan.sourceMembership, live.membership);
+  if (diff.added.length || diff.removed.length || diff.weightChanged.length) {
+    return { stale: true, reason: "membership-changed", diff };
+  }
+  return { stale: false };
+}
+
+/** A stale plan needs a refreshed preview before it can be used again. */
+export function requiresRefreshedPreview(result: StaleHandoverResult): boolean {
+  return result.stale;
+}
+
+export type CheckResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+export type DepartureCheck = {
+  id: "membership" | "dependencies";
+  status: "complete" | "open";
+  detail: string;
+};
+
+/**
+ * Verifies a departure from fresh reads. A failed read never counts as
+ * complete: the check stays open.
+ */
+export function verifyDepartureCompletion(input: {
+  departingAddress: string;
+  membership: CheckResult<HandoverMembership>;
+  /** Addresses of items still depending on the departing owner. */
+  dependencies: CheckResult<string[]>;
+}): DepartureCheck[] {
+  const checks: DepartureCheck[] = [];
+  if (!input.membership.ok) {
+    checks.push({ id: "membership", status: "open", detail: `Read failed: ${input.membership.error}` });
+  } else if (input.departingAddress in input.membership.value) {
+    checks.push({ id: "membership", status: "open", detail: "Departing owner is still a member." });
+  } else {
+    checks.push({ id: "membership", status: "complete", detail: "Departing owner is no longer a member." });
+  }
+  if (!input.dependencies.ok) {
+    checks.push({ id: "dependencies", status: "open", detail: `Read failed: ${input.dependencies.error}` });
+  } else if (input.dependencies.value.length > 0) {
+    checks.push({
+      id: "dependencies",
+      status: "open",
+      detail: `${input.dependencies.value.length} dependency(ies) remain.`,
+    });
+  } else {
+    checks.push({ id: "dependencies", status: "complete", detail: "No remaining dependencies." });
+  }
+  return checks;
+}
+
+export type SanitizedHandoverChecklist = {
+  network: string;
+  contractId: string;
+  tasks: Array<{ id: string; title: string; status: HandoverTaskStatus; proposalId?: number }>;
+};
+
+/** Exports task status and public proposal references only. */
+export function exportSanitizedHandoverChecklist(plan: HandoverPlan): SanitizedHandoverChecklist {
+  return {
+    network: plan.network,
+    contractId: plan.contractId,
+    tasks: plan.tasks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      ...(t.proposalId !== undefined ? { proposalId: t.proposalId } : {}),
+    })),
+  };
+}
