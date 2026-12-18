@@ -190,3 +190,36 @@ export function verifyPeriod(journal, period) {
   if (!closed) fail(`period ${period} is not closed`);
   return periodChecksum(journal, period) === closed.checksum;
 }
+
+// Month-end checklist, recomputed from the journal on every call so it always
+// reflects the current postings. `categories` is the set of mapped categories.
+export function monthEndChecklist(journal, period, { categories = [] } = {}) {
+  const mapped = new Set(categories);
+  const postings = journal.postings.filter((posting) => periodOf(posting.date) === period);
+
+  const unmapped = [
+    ...new Set(postings.flatMap((posting) => posting.lines.map((line) => line.category || "uncategorized"))),
+  ]
+    .filter((category) => !mapped.has(category))
+    .sort();
+
+  const imbalances = postings
+    .map((posting) => ({
+      postingId: posting.id,
+      treasury: posting.treasury,
+      asset: posting.asset,
+      difference: posting.lines.reduce((sum, line) => sum + parseAmount(line.amount), 0n),
+    }))
+    .filter((entry) => entry.difference !== 0n)
+    .map((entry) => ({ ...entry, difference: formatAmount(entry.difference) }));
+
+  const closed = journal.closedPeriods[period];
+  const items = [
+    { id: "postings", done: postings.length > 0, detail: `${postings.length} postings` },
+    { id: "categories-mapped", done: unmapped.length === 0, detail: unmapped },
+    { id: "balanced", done: imbalances.length === 0, detail: imbalances },
+    { id: "period-closed", done: Boolean(closed) && verifyPeriod(journal, period), detail: closed ? closed.checksum : null },
+  ];
+  const completed = items.filter((item) => item.done).length;
+  return { period, items, completed, total: items.length, complete: completed === items.length };
+}

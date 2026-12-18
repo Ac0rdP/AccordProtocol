@@ -6,6 +6,7 @@ import {
   createJournal,
   formatAmount,
   importOpeningBalances,
+  monthEndChecklist,
   parseAmount,
   reversePosting,
   verifyPeriod,
@@ -141,4 +142,56 @@ test("a linked correction is allowed in an open period", () => {
   assert.equal(reversal.reverses, "p-1");
   assert.equal(journal.reversals["p-1"], "p-1-rev");
   assert.equal(verifyPeriod(journal, "2026-10"), true);
+});
+
+function item(checklist, id) {
+  return checklist.items.find((entry) => entry.id === id);
+}
+
+test("the checklist surfaces unmapped categories and imbalances", () => {
+  const journal = sampleJournal();
+  addPosting(journal, {
+    id: "p-2",
+    treasury: "GSYNTHTREASURY1",
+    asset: "XLM",
+    date: "2026-10-20",
+    lines: [
+      { account: "expenses:hosting", category: "hosting", amount: "10" },
+      { account: "treasury:main", category: "treasury", amount: "-9.9999999" },
+    ],
+  });
+
+  const checklist = monthEndChecklist(journal, "2026-10", { categories: ["payroll", "treasury"] });
+  assert.deepEqual(item(checklist, "categories-mapped").detail, ["hosting"]);
+  assert.deepEqual(item(checklist, "balanced").detail, [
+    { postingId: "p-2", treasury: "GSYNTHTREASURY1", asset: "XLM", difference: "0.0000001" },
+  ]);
+  assert.equal(checklist.complete, false);
+});
+
+test("completion is recomputed when the journal changes", () => {
+  const journal = sampleJournal();
+  const categories = ["payroll", "treasury"];
+  let checklist = monthEndChecklist(journal, "2026-10", { categories });
+  assert.equal(checklist.completed, 3);
+  assert.equal(item(checklist, "period-closed").done, false);
+
+  closePeriod(journal, "2026-10");
+  checklist = monthEndChecklist(journal, "2026-10", { categories });
+  assert.equal(checklist.complete, true);
+
+  // A new category shows up as unmapped in the next period right away.
+  addPosting(journal, {
+    id: "p-3",
+    treasury: "GSYNTHTREASURY1",
+    asset: "USDC",
+    date: "2026-11-02",
+    lines: [
+      { account: "expenses:legal", category: "legal", amount: "5" },
+      { account: "treasury:main", category: "treasury", amount: "-5" },
+    ],
+  });
+  checklist = monthEndChecklist(journal, "2026-11", { categories });
+  assert.deepEqual(item(checklist, "categories-mapped").detail, ["legal"]);
+  assert.equal(checklist.complete, false);
 });
