@@ -3998,13 +3998,6 @@ fn validate_payment_metadata(metadata: &PaymentMetadata) -> Result<(), ContractE
     }
     Ok(())
 }
-    let client = token::Client::new(env, token_address);
-    // Require decimals, symbol, and name to all succeed to consider this a valid token.
-    if client.try_decimals().is_err() || client.try_symbol().is_err() || client.try_name().is_err()
-    {
-        return Err(ContractError::InvalidToken);
-    }
-}
 
 /// Validates all tokens in a DEX swap path against the asset registry.
 fn validate_swap_path(env: &Env, path: &Vec<Address>) -> Result<(), ContractError> {

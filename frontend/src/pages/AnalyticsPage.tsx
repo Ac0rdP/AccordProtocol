@@ -1,3 +1,4 @@
+import { RestrictedFunds } from "../components/RestrictedFunds";
 import { useMemo, useState } from "react";
 import { jsPDF } from "jspdf";
 import { StatCard } from "../components/StatCard";
@@ -220,7 +221,7 @@ export function AnalyticsPage() {
             type="button"
             onClick={handleDownloadStatement}
             disabled={!data}
-            aria-label="Download Statement (PDF) for the current analytics filters"
+            aria-label="Download PDF treasury statement for the current analytics filters"
             className="text-xs px-3 py-1 bg-emerald-700 text-white hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
           >
             Download Statement (PDF)
@@ -357,6 +358,7 @@ export function AnalyticsPage() {
         error={error}
         onRetry={refresh}
       />
+      <RestrictedFunds />
     </>
   );
 }
