@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  createDeadlineClockExercise,
   createMemoryStorage,
   createPracticeSession,
   createRevocationExercise,
@@ -149,5 +150,39 @@ describe("Revocation exercise (#1262)", () => {
     const exercise = await createRevocationExercise();
     const [, , carol] = exercise.session.owners;
     await expect(exercise.revokeAs(carol.address)).rejects.toThrow();
+  });
+});
+
+describe("Deadline clock exercise (#1263)", () => {
+  it("advances to one second before, at, and after expiry, matching the contract boundary", async () => {
+    const exercise = await createDeadlineClockExercise();
+
+    const before = await exercise.oneSecondBeforeExpiry();
+    expect(before.now).toBe(exercise.deadline - 1n);
+    expect(before.expired).toBe(false);
+    expect(before.status).toBe("Ready");
+
+    // Boundary: exactly at the deadline the proposal has NOT expired yet.
+    const at = await exercise.atExpiry();
+    expect(at.now).toBe(exercise.deadline);
+    expect(at.expired).toBe(false);
+
+    const after = await exercise.afterExpiry();
+    expect(after.now).toBe(exercise.deadline + 1n);
+    expect(after.expired).toBe(true);
+    expect(after.status).toBe("Expired");
+    exercise.session.assertNoLiveNetworkOrSigning();
+  });
+
+  it("edge case: reset returns the clock and proposal to the starting state", async () => {
+    const exercise = await createDeadlineClockExercise();
+    await exercise.afterExpiry();
+
+    await exercise.reset();
+
+    expect(exercise.session.contract.now).toBeLessThanOrEqual(exercise.deadline);
+    const fresh = await exercise.oneSecondBeforeExpiry();
+    expect(fresh.expired).toBe(false);
+    expect(fresh.status).toBe("Ready");
   });
 });

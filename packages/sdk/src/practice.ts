@@ -483,3 +483,97 @@ export async function createRevocationExercise(
     },
   };
 }
+
+// ─── #1263: Deadline Clock Exercise ──────────────────────────────────────────
+
+export interface DeadlineClockReading {
+  now: bigint;
+  deadline: bigint;
+  status: ProposalStatus;
+  expired: boolean;
+  explanation: string;
+}
+
+export interface DeadlineClockExercise {
+  readonly session: PracticeSession;
+  readonly proposalId: number;
+  readonly deadline: bigint;
+  /** Advances the ledger clock to an absolute Unix second and reads the status. */
+  advanceTo(targetSeconds: bigint): Promise<DeadlineClockReading>;
+  oneSecondBeforeExpiry(): Promise<DeadlineClockReading>;
+  atExpiry(): Promise<DeadlineClockReading>;
+  afterExpiry(): Promise<DeadlineClockReading>;
+  /** Resets the clock and proposal back to the starting state. */
+  reset(): Promise<void>;
+}
+
+/**
+ * Seeds a #1259 practice session with a Ready proposal whose deadline can be
+ * advanced to one second before, exactly at, and one second after expiry
+ * (#1263). Mirrors the contract boundary (`MockAccordContract.status`): a
+ * proposal only expires when the ledger time is strictly greater than the
+ * deadline, so being exactly at the deadline is not yet expired.
+ */
+export async function createDeadlineClockExercise(
+  backingStorage?: KeyValueStorage,
+): Promise<DeadlineClockExercise> {
+  const owners: PracticeOwner[] = FICTIONAL_PRACTICE_OWNERS.map((o) => ({ ...o, weight: 1 }));
+  const session = createPracticeSession({
+    sessionId: "deadline-clock",
+    owners,
+    threshold: 2,
+    backingStorage,
+  });
+  const deadline = session.contract.now + 3_600n;
+  const proposalId = 1;
+
+  async function seed(): Promise<void> {
+    await session.contract.createProposal(
+      owners[0].address,
+      [{ token: FICTIONAL_TOKEN, to: FICTIONAL_RECIPIENT, amount: 80_0000000n }],
+      "Practice deadline clock transfer",
+      deadline,
+    );
+    await session.contract.approve(owners[0].address, proposalId);
+    await session.contract.approve(owners[1].address, proposalId);
+  }
+  await seed();
+
+  async function advanceTo(targetSeconds: bigint): Promise<DeadlineClockReading> {
+    const now = session.contract.now;
+    if (targetSeconds < now) {
+      throw new Error(`The practice clock cannot move backwards (from ${now} to ${targetSeconds}). Use reset() instead.`);
+    }
+    if (targetSeconds > now) {
+      session.contract.advanceTime(targetSeconds - now);
+    }
+    const proposal = await session.contract.getProposal(proposalId);
+    const position =
+      session.contract.now < deadline
+        ? `${deadline - session.contract.now} second(s) before expiry`
+        : session.contract.now === deadline
+          ? "exactly at expiry"
+          : "after expiry";
+    return {
+      now: session.contract.now,
+      deadline,
+      status: proposal.status,
+      expired: proposal.status === "Expired",
+      explanation: `Clock is ${position} (now ${session.contract.now}, deadline ${deadline}). The contract expires a proposal only when now > deadline, so its status is ${proposal.status}.`,
+    };
+  }
+
+  return {
+    session,
+    proposalId,
+    deadline,
+    advanceTo,
+    oneSecondBeforeExpiry: () => advanceTo(deadline - 1n),
+    atExpiry: () => advanceTo(deadline),
+    afterExpiry: () => advanceTo(deadline + 1n),
+    async reset(): Promise<void> {
+      session.reset();
+      await seed();
+    },
+  };
+}
