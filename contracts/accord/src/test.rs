@@ -34,6 +34,74 @@ fn non_snapshot_env() -> Env {
 }
 
 #[test]
+fn proposal_amendment_resets_partial_votes_and_records_history() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let old_recipient = Address::generate(&env);
+    let new_recipient = Address::generate(&env);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &old_recipient, 10, &token_client.address),
+        &str(&env, "before"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    let amendment_id = client.amend_proposal(
+        &owner_a,
+        &id,
+        &t(&env, &new_recipient, 25, &token_client.address),
+        &str(&env, "after"),
+        &(DEADLINE + 100),
+        &ProposalCategory::Payroll,
+    );
+    assert_eq!(amendment_id, 1);
+    let amended = client.get_proposal(&id);
+    assert_eq!(amended.status, ProposalStatus::Pending);
+    assert_eq!(amended.approvals, 0);
+    assert_eq!(amended.approval_weight, 0);
+    assert!(!client.has_approved(&id, &owner_a));
+    let history = client.get_proposal_amendments(&id);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.get(0).unwrap().version, 1);
+    assert_eq!(history.get(0).unwrap().previous_description, str(&env, "before"));
+}
+
+#[test]
+fn proposal_amendment_requires_owner_and_is_blocked_after_quorum() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "immutable after quorum"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_amend_proposal_metadata(
+            &owner_b,
+            &id,
+            &str(&env, "unauthorized"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    assert_eq!(
+        client.try_amend_proposal_metadata(
+            &owner_a,
+            &id,
+            &str(&env, "too late"),
+            &(DEADLINE + 100),
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::ProposalAlreadyReady))
+    );
+}
+
+#[test]
 fn abstention_counts_participation_but_never_approval_weight() {
     let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
     let id = client.create_proposal(
@@ -11919,13 +11987,14 @@ fn permissionless_sweep_skips_live_proposals_and_is_idempotent_while_frozen() {
 fn storage_migration_registry_lists_supported_versions() {
     let (_, client, _, _, _, _, _) = setup(2);
     let supported = client.get_supported_storage_versions();
-    assert_eq!(supported.len(), 8);
+    assert_eq!(supported.len(), 9);
     assert!(supported.contains(0));
     assert!(supported.contains(3));
     assert!(supported.contains(4));
     assert!(supported.contains(5));
     assert!(supported.contains(6));
     assert!(supported.contains(7));
+    assert!(supported.contains(8));
     assert!(supported.contains(STORAGE_SCHEMA_VERSION));
     assert!(client.is_storage_version_supported(&STORAGE_SCHEMA_VERSION));
     assert!(!client.is_storage_version_supported(&99));
@@ -12718,7 +12787,7 @@ fn test_treasury_zero_limit_blocks_outflows() {
 }
 
 #[test]
-fn test_storage_version_7_and_migrate_to_v7() {
+fn test_storage_version_8_and_migrate_storage_versions() {
     let (env, client, owner_a, owner_b, _, _, _) = setup(2);
 
     assert_eq!(client.get_storage_version(), STORAGE_SCHEMA_VERSION);
@@ -12727,7 +12796,7 @@ fn test_storage_version_7_and_migrate_to_v7() {
     approvers.push_back(owner_a.clone());
     approvers.push_back(owner_b.clone());
     assert_eq!(
-        client.try_migrate_storage(&approvers, &7, &7),
+        client.try_migrate_storage(&approvers, &8, &8),
         Err(Ok(ContractError::AlreadyMigrated))
     );
 
@@ -12756,6 +12825,13 @@ fn test_storage_version_7_and_migrate_to_v7() {
     assert!(client.get_pending_upgrade().is_none());
     assert_eq!(
         client.try_migrate_to_v7(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+
+    client.migrate_to_v8(&approvers);
+    assert_eq!(client.get_storage_version(), 8);
+    assert_eq!(
+        client.try_migrate_to_v8(&approvers),
         Err(Ok(ContractError::AlreadyMigrated))
     );
 }

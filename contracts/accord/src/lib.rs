@@ -594,6 +594,25 @@ pub struct Proposal {
     pub attachment_hash: Option<BytesN<32>>,
 }
 
+/// A persisted snapshot of a proposal after one amendment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalAmendment {
+    pub amendment_id: u32,
+    pub version: u32,
+    pub proposer: Address,
+    pub amended_by: Address,
+    pub timestamp: u64,
+    pub description: String,
+    pub deadline: u64,
+    pub kind: ProposalKind,
+    pub category: ProposalCategory,
+    pub previous_description: String,
+    pub previous_deadline: u64,
+    pub previous_kind: ProposalKind,
+    pub previous_category: ProposalCategory,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct ProposalSimulation {
@@ -627,6 +646,23 @@ pub struct DiscussionReference {
     pub hash: Option<BytesN<32>>,
     pub set_by: Address,
     pub updated_at: u64,
+}
+
+/// Emitted after a proposal is amended before it reaches quorum.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalAmendedEvent {
+    pub id: u64,
+    pub amendment_id: u32,
+    pub amendment_version: u32,
+    pub proposer: Address,
+    pub amended_by: Address,
+    pub timestamp: u64,
+    pub description: String,
+    pub deadline: u64,
+    pub kind: ProposalKind,
+    pub category: ProposalCategory,
+    pub version: u32,
 }
 
 /// Emitted when a comment is added to a proposal.
@@ -1867,6 +1903,12 @@ pub enum ContractError {
     InvalidDiscussionReference = 133,
     /// Discussion reference URI exceeds maximum allowed length.
     DiscussionReferenceTooLong = 134,
+    ProposalAlreadyReady = 135,
+    TooManyAmendments = 136,
+    AmendmentNoChanges = 137,
+    AmendmentUnsupported = 138,
+    ProposalAmendmentLimitReached = 139,
+    ProposalAmendedAfterQuorum = 140,
 }
 
 // ─── Storage Keys ────────────────────────────────────────────────────────────
@@ -1890,6 +1932,7 @@ fn next_id_key() -> Symbol {
 pub const MAX_COMMENT_LEN: u32 = 500;
 pub const MAX_COMMENTS_PER_PROPOSAL: u32 = 50;
 pub const MAX_DISCUSSION_URI_LEN: u32 = 300;
+pub const MAX_PROPOSAL_AMENDMENTS: u32 = 50;
 
 fn comments_key(proposal_id: u64) -> (Symbol, u64) {
     (symbol_short!("PCOMM"), proposal_id)
@@ -1897,6 +1940,29 @@ fn comments_key(proposal_id: u64) -> (Symbol, u64) {
 
 fn discussion_ref_key(proposal_id: u64) -> (Symbol, u64) {
     (symbol_short!("PDISC"), proposal_id)
+}
+
+fn amendments_key(proposal_id: u64) -> (Symbol, u64) {
+    (symbol_short!("PAMD"), proposal_id)
+}
+
+fn read_amendments(env: &Env, proposal_id: u64) -> Vec<ProposalAmendment> {
+    let key = amendments_key(proposal_id);
+    if let Some(amendments) =
+        env.storage().persistent().get::<_, Vec<ProposalAmendment>>(&key)
+    {
+        bump_persistent(env, &key);
+        amendments
+    } else {
+        Vec::new(env)
+    }
+}
+
+fn write_amendments(env: &Env, proposal_id: u64, amendments: &Vec<ProposalAmendment>) {
+    let key = amendments_key(proposal_id);
+    env.storage().persistent().set(&key, amendments);
+    bump_persistent(env, &key);
+    bump_instance(env);
 }
 
 fn read_comments(env: &Env, proposal_id: u64) -> Vec<ProposalComment> {
@@ -2082,7 +2148,8 @@ pub const DEFAULT_OWNER_ROLES: [Role; 3] = [Role::Proposer, Role::Approver, Role
 /// Version 5 adds the staged-upgrade record.
 /// Version 6 adds atomic multi-action batch proposals.
 /// Version 7 adds proposal comments and discussion references.
-const STORAGE_SCHEMA_VERSION: u32 = 7;
+/// Version 8 adds append-only proposal amendment history.
+const STORAGE_SCHEMA_VERSION: u32 = 8;
 
 /// Every storage layout this contract can read or migrate to. `0` is the
 /// pre-versioning legacy layout, `1` added weighted governance/RBAC, `2` added
@@ -2092,7 +2159,7 @@ const STORAGE_SCHEMA_VERSION: u32 = 7;
 /// added atomic multi-action batch proposals, and `7` added proposal comments
 /// and discussion references. A version outside this list is unknown and must
 /// be refused.
-pub const SUPPORTED_STORAGE_VERSIONS: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+pub const SUPPORTED_STORAGE_VERSIONS: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 /// Minimum delay between a `RotateOwner` proposal reaching quorum and its
 /// activation. Gives the existing owner key time to object before handoff.
@@ -2120,7 +2187,7 @@ const MAX_GUARDIANS: u32 = 10;
 ///   3 — adds abstention events and participation fields to the abstention
 ///       views. Abstentions are participation records and never approval weight.
 ///   4 — adds proposal-comment and discussion-reference events.
-pub const EVENT_SCHEMA_VERSION: u32 = 4;
+pub const EVENT_SCHEMA_VERSION: u32 = 5;
 
 fn max_single_owner_weight_pct_key() -> Symbol {
     symbol_short!("MAXOWNP")
@@ -6989,6 +7056,14 @@ impl AccordContract {
         Self::migrate_storage(env, approvers, current, 7)
     }
 
+    pub fn migrate_to_v8(
+        env: Env,
+        approvers: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        let current = read_storage_version(&env);
+        Self::migrate_storage(env, approvers, current, 8)
+    }
+
     /// Compatibility alias for deployments that used the earlier migration
     /// entrypoint name.
     pub fn migrate_to_odr(
@@ -7349,6 +7424,222 @@ impl AccordContract {
         );
 
         Ok(())
+    }
+
+    /// Amends metadata and transfer recipients before quorum. Existing votes are
+    /// invalidated because the approved payload is replaced.
+    pub fn amend_proposal(
+        env: Env,
+        proposer: Address,
+        proposal_id: u64,
+        transfers: Vec<Transfer>,
+        description: String,
+        deadline: u64,
+        category: ProposalCategory,
+    ) -> Result<u32, ContractError> {
+        validate_transfer_proposal(&env, &proposer, &transfers, &description, deadline)?;
+        let mut proposal = read_proposal(&env, proposal_id)?;
+        if proposal.proposer != proposer {
+            return Err(ContractError::Unauthorized);
+        }
+        proposal.status = derive_status(&env, &proposal);
+        if matches!(proposal.status, ProposalStatus::Expired) {
+            return Err(ContractError::ProposalExpired);
+        }
+        if proposal.approvals >= proposal.quorum_weight {
+            return Err(ContractError::ProposalAlreadyReady);
+        }
+        if !matches!(proposal.status, ProposalStatus::Pending) {
+            return Err(ContractError::ProposalNotActive);
+        }
+        let new_kind = match &proposal.kind {
+            ProposalKind::Transfer(_) => ProposalKind::Transfer(transfers.clone()),
+            _ => return Err(ContractError::AmendmentUnsupported),
+        };
+        if proposal.description == description
+            && proposal.deadline == deadline
+            && proposal.category == category
+            && proposal.kind == new_kind
+        {
+            return Err(ContractError::AmendmentNoChanges);
+        }
+        let mut amendments = read_amendments(&env, proposal_id);
+        if amendments.len() >= MAX_PROPOSAL_AMENDMENTS {
+            return Err(ContractError::TooManyAmendments);
+        }
+        let amendment_id = amendments.len().saturating_add(1);
+        let previous_description = proposal.description.clone();
+        let previous_deadline = proposal.deadline;
+        let previous_kind = proposal.kind.clone();
+        let previous_category = proposal.category.clone();
+        proposal.description = description.clone();
+        proposal.deadline = deadline;
+        proposal.category = category.clone();
+        proposal.kind = new_kind.clone();
+        proposal.approvals = 0;
+        proposal.approval_weight = 0;
+        proposal.ready_at = 0;
+        proposal.status = ProposalStatus::Pending;
+        let owners = read_owners_map(&env)?;
+        for owner in owners.keys().iter() {
+            write_approval_weight(&env, proposal_id, &owner, 0);
+            write_abstention_weight(&env, proposal_id, &owner, 0);
+            write_soft_approval_weight(&env, proposal_id, &owner, 0);
+        }
+        write_proposal(&env, &proposal);
+        let timestamp = env.ledger().timestamp();
+        amendments.push_back(ProposalAmendment {
+            amendment_id,
+            version: amendment_id,
+            proposer: proposer.clone(),
+            amended_by: proposer.clone(),
+            timestamp,
+            description: description.clone(),
+            deadline,
+            kind: new_kind.clone(),
+            category: category.clone(),
+            previous_description,
+            previous_deadline,
+            previous_kind,
+            previous_category,
+        });
+        write_amendments(&env, proposal_id, &amendments);
+        env.events().publish(
+            (Symbol::new(&env, "prop_amend"),),
+            ProposalAmendedEvent {
+                id: proposal_id,
+                amendment_id,
+                amendment_version: amendment_id,
+                proposer: proposer.clone(),
+                amended_by: proposer,
+                timestamp,
+                description,
+                deadline,
+                kind: new_kind,
+                category,
+                version: EVENT_SCHEMA_VERSION,
+            },
+        );
+        Ok(amendment_id)
+    }
+
+    /// Amends description, deadline, and category while preserving proposal kind.
+    pub fn amend_proposal_metadata(
+        env: Env,
+        proposer: Address,
+        proposal_id: u64,
+        description: String,
+        deadline: u64,
+        category: ProposalCategory,
+    ) -> Result<u32, ContractError> {
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let mut proposal = read_proposal(&env, proposal_id)?;
+        if proposal.proposer != proposer {
+            return Err(ContractError::Unauthorized);
+        }
+        proposal.status = derive_status(&env, &proposal);
+        if matches!(proposal.status, ProposalStatus::Expired) {
+            return Err(ContractError::ProposalExpired);
+        }
+        if proposal.approvals >= proposal.quorum_weight {
+            return Err(ContractError::ProposalAlreadyReady);
+        }
+        if !matches!(proposal.status, ProposalStatus::Pending) {
+            return Err(ContractError::ProposalNotActive);
+        }
+        require_kind_not_frozen(&env, proposal_kind_tag(&proposal.kind))?;
+        validate_description(&description)?;
+        let now = env.ledger().timestamp();
+        if deadline <= now {
+            return Err(ContractError::InvalidDeadline);
+        }
+        if deadline - now > MAX_PROPOSAL_DURATION {
+            return Err(ContractError::InvalidDuration);
+        }
+        if proposal.description == description
+            && proposal.deadline == deadline
+            && proposal.category == category
+        {
+            return Err(ContractError::AmendmentNoChanges);
+        }
+        let mut amendments = read_amendments(&env, proposal_id);
+        if amendments.len() >= MAX_PROPOSAL_AMENDMENTS {
+            return Err(ContractError::TooManyAmendments);
+        }
+        let amendment_id = amendments.len().saturating_add(1);
+        let previous_description = proposal.description.clone();
+        let previous_deadline = proposal.deadline;
+        let previous_kind = proposal.kind.clone();
+        let previous_category = proposal.category.clone();
+        proposal.description = description.clone();
+        proposal.deadline = deadline;
+        proposal.category = category.clone();
+        proposal.approvals = 0;
+        proposal.approval_weight = 0;
+        proposal.ready_at = 0;
+        proposal.status = ProposalStatus::Pending;
+        let owners = read_owners_map(&env)?;
+        for owner in owners.keys().iter() {
+            write_approval_weight(&env, proposal_id, &owner, 0);
+            write_abstention_weight(&env, proposal_id, &owner, 0);
+            write_soft_approval_weight(&env, proposal_id, &owner, 0);
+        }
+        write_proposal(&env, &proposal);
+        let timestamp = env.ledger().timestamp();
+        amendments.push_back(ProposalAmendment {
+            amendment_id,
+            version: amendment_id,
+            proposer: proposer.clone(),
+            amended_by: proposer.clone(),
+            timestamp,
+            description: description.clone(),
+            deadline,
+            kind: proposal.kind.clone(),
+            category: category.clone(),
+            previous_description,
+            previous_deadline,
+            previous_kind,
+            previous_category,
+        });
+        write_amendments(&env, proposal_id, &amendments);
+        env.events().publish(
+            (Symbol::new(&env, "prop_amend"),),
+            ProposalAmendedEvent {
+                id: proposal_id,
+                amendment_id,
+                amendment_version: amendment_id,
+                proposer: proposer.clone(),
+                amended_by: proposer,
+                timestamp,
+                description,
+                deadline,
+                kind: proposal.kind,
+                category,
+                version: EVENT_SCHEMA_VERSION,
+            },
+        );
+        Ok(amendment_id)
+    }
+
+    /// Amends recipients and amounts for a transfer proposal.
+    pub fn amend_proposal_recipients(
+        env: Env,
+        proposer: Address,
+        proposal_id: u64,
+        transfers: Vec<Transfer>,
+    ) -> Result<u32, ContractError> {
+        let proposal = read_proposal(&env, proposal_id)?;
+        Self::amend_proposal(
+            env,
+            proposer,
+            proposal_id,
+            transfers,
+            proposal.description,
+            proposal.deadline,
+            proposal.category,
+        )
     }
 
     /// Cancels a proposal that is still pending. A proposal that reached quorum,
@@ -10020,6 +10311,29 @@ impl AccordContract {
         let mut proposal = read_proposal(&env, proposal_id)?;
         proposal.status = derive_status(&env, &proposal);
         Ok(proposal)
+    }
+
+    pub fn get_proposal_amendments(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<Vec<ProposalAmendment>, ContractError> {
+        read_proposal(&env, proposal_id)?;
+        Ok(read_amendments(&env, proposal_id))
+    }
+
+    pub fn get_proposal_history(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<Vec<ProposalAmendment>, ContractError> {
+        Self::get_proposal_amendments(env, proposal_id)
+    }
+
+    pub fn get_proposal_amendment_count(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<u32, ContractError> {
+        read_proposal(&env, proposal_id)?;
+        Ok(read_amendments(&env, proposal_id).len())
     }
 
     /// Returns a page of proposals. `offset` is a 0-based index; `limit` is capped at 20.
