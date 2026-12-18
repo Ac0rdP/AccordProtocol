@@ -7,6 +7,7 @@ import { RecurringForecastChart } from "../components/RecurringForecastChart";
 import { RecurringCalendar } from "../components/RecurringCalendar";
 import { PageState } from "../components/PageState";
 import {
+  buildForecastAssumptionSheet,
   exportProjectedShortfallsCsv,
   freezeForecastProjection,
   measureForecastAccuracy,
@@ -138,17 +139,26 @@ function ForecastScenarioTools({ schedules }: { schedules: RecurringSchedule[] }
     [schedules, deposits],
   );
 
+  const projectionOptions = useMemo(() => ({
+    startDate,
+    months: 6,
+    openingBalances: Object.fromEntries(
+      tokens
+        .filter((token) => openingBalances[token]?.trim())
+        .map((token) => [token, openingBalances[token]]),
+    ),
+    minimumReserves: Object.fromEntries(
+      tokens
+        .filter((token) => minimumReserves[token]?.trim())
+        .map((token) => [token, minimumReserves[token]]),
+    ),
+    deposits,
+  }), [startDate, tokens, openingBalances, minimumReserves, deposits]);
+
   const scenario = useMemo(() => {
     try {
-      const options = {
-        startDate,
-        months: 6,
-        openingBalances: Object.fromEntries(tokens.map((token) => [token, openingBalances[token] ?? "0"])),
-        minimumReserves: Object.fromEntries(tokens.map((token) => [token, minimumReserves[token] ?? "0"])),
-        deposits,
-      };
       return {
-        result: stressDelayedDeposits(schedules, options, delayDays),
+        result: stressDelayedDeposits(schedules, projectionOptions, delayDays),
         error: null,
       };
     } catch (error) {
@@ -157,7 +167,12 @@ function ForecastScenarioTools({ schedules }: { schedules: RecurringSchedule[] }
         error: error instanceof Error ? error.message : "Could not calculate the forecast scenario.",
       };
     }
-  }, [schedules, startDate, openingBalances, minimumReserves, tokens, deposits, delayDays]);
+  }, [schedules, projectionOptions, delayDays]);
+
+  const assumptionSheet = useMemo(
+    () => buildForecastAssumptionSheet(schedules, projectionOptions),
+    [schedules, projectionOptions],
+  );
 
   const accuracy = useMemo((): { rows: ForecastAccuracyRow[]; error: string | null } => {
     if (!frozenForecast) return { rows: [], error: null };
@@ -233,7 +248,8 @@ function ForecastScenarioTools({ schedules }: { schedules: RecurringSchedule[] }
                 aria-label={`Scenario ${token} starting balance`}
                 className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm"
                 inputMode="decimal"
-                value={openingBalances[token] ?? "0"}
+                value={openingBalances[token] ?? ""}
+                placeholder="Unavailable"
                 onChange={(event) =>
                   setOpeningBalances((current) => ({ ...current, [token]: event.target.value }))
                 }
@@ -245,13 +261,34 @@ function ForecastScenarioTools({ schedules }: { schedules: RecurringSchedule[] }
                 aria-label={`Scenario ${token} minimum reserve`}
                 className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm"
                 inputMode="decimal"
-                value={minimumReserves[token] ?? "0"}
+                value={minimumReserves[token] ?? ""}
+                placeholder="No reserve"
                 onChange={(event) =>
                   setMinimumReserves((current) => ({ ...current, [token]: event.target.value }))
                 }
               />
             </label>
           </div>
+        ))}
+      </div>
+
+      <div className="mb-4 rounded border border-zinc-800 bg-zinc-950 p-3 text-xs" aria-label="Forecast assumption sheet">
+        <h4 className="font-medium text-zinc-200">Forecast assumption sheet</h4>
+        <p className="mt-1 text-zinc-400">
+          Date range: {assumptionSheet.startDate} to {assumptionSheet.endDate}
+        </p>
+        <p className="mt-1 text-zinc-400">
+          Starting balances: {assumptionSheet.startingBalances.map((balance) =>
+            `${balance.token}=${balance.amount ?? "Unavailable"}`,
+          ).join(", ") || "None"}
+        </p>
+        <p className="mt-1 text-zinc-400">
+          Included schedules: {assumptionSheet.includedSchedules.map((schedule) =>
+            `#${schedule.id} ${schedule.amount} ${schedule.token}`,
+          ).join(", ") || "None"}
+        </p>
+        {assumptionSheet.unavailableInputs.map((input) => (
+          <p key={input} role="alert" className="mt-1 text-amber-300">{input}</p>
         ))}
       </div>
 
