@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RecurringSchedule } from "../types/accord";
 import {
   calculateFundingGapsByDate,
+  compareCashPlans,
   createForecastScenario,
   updateScenarioSchedule,
 } from "./forecast";
@@ -36,5 +37,21 @@ describe("funding gaps by settlement date", () => {
     expect(report.closingBalance).toBe(300);
     expect(report.worstIntradayDeficit).toBe(200);
     expect(report.deficitDates).toEqual(["2026-05-01"]);
+  });
+});
+
+describe("compare cash plans", () => {
+  it("aligns by date and asset and handles assets missing from one plan", () => {
+    const diff = compareCashPlans(
+      [{ date: "2026-06-01", asset: "USDC", balance: 1000 }],
+      [
+        { date: "2026-06-01", asset: "USDC", balance: 1250 },
+        { date: "2026-06-01", asset: "XLM", balance: 400 },
+      ],
+    );
+    expect(diff).toEqual([
+      { date: "2026-06-01", asset: "USDC", planABalance: 1000, planBBalance: 1250, difference: 250 },
+      { date: "2026-06-01", asset: "XLM", planABalance: 0, planBBalance: 400, difference: 400 },
+    ]);
   });
 });

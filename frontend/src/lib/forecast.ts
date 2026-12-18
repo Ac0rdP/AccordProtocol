@@ -281,3 +281,48 @@ export function calculateFundingGapsByDate(
     deficitDates: Array.from(deficitDates),
   };
 }
+
+export type CashPlanPoint = {
+  date: string;
+  asset: string;
+  balance: number;
+};
+
+export type CashPlanDiffRow = {
+  date: string;
+  asset: string;
+  planABalance: number;
+  planBBalance: number;
+  difference: number;
+};
+
+export function compareCashPlans(
+  planA: CashPlanPoint[],
+  planB: CashPlanPoint[],
+): CashPlanDiffRow[] {
+  const index = new Map<string, { date: string; asset: string; a: number; b: number }>();
+
+  for (const pt of planA) {
+    const key = `${pt.date}::${pt.asset}`;
+    const entry = index.get(key) ?? { date: pt.date, asset: pt.asset, a: 0, b: 0 };
+    entry.a = pt.balance;
+    index.set(key, entry);
+  }
+
+  for (const pt of planB) {
+    const key = `${pt.date}::${pt.asset}`;
+    const entry = index.get(key) ?? { date: pt.date, asset: pt.asset, a: 0, b: 0 };
+    entry.b = pt.balance;
+    index.set(key, entry);
+  }
+
+  return Array.from(index.values())
+    .sort((x, y) => x.date.localeCompare(y.date) || x.asset.localeCompare(y.asset))
+    .map((entry) => ({
+      date: entry.date,
+      asset: entry.asset,
+      planABalance: entry.a,
+      planBBalance: entry.b,
+      difference: entry.b - entry.a,
+    }));
+}
