@@ -6,6 +6,15 @@ import { downloadCsv } from "../lib/analytics";
 
 vi.mock("../lib/analytics", () => ({ downloadCsv: vi.fn() }));
 
+test("allocates a synthetic deposit across the selected same-token funds", () => {
+  render(<RestrictedFunds />);
+  fireEvent.click(screen.getByText("Allocate deposit"));
+  expect(
+    screen.getByRole("link", { name: "deposit:synthetic-deposit-1:training" }),
+  ).toBeTruthy();
+  expect(screen.getByText("100 USDC")).toBeTruthy();
+});
+
 test("reviews documentation, exports a single fund and previews both sides", () => {
   render(<RestrictedFunds />);
   expect(screen.getByText(/Missing evidence/).textContent).toContain(

@@ -2,7 +2,7 @@
 type RecordBase = { id: string; date: string; amount: string };
 type Activity = RecordBase &
   (
-    | { kind: "allocation"; source: string }
+    | { kind: "allocation"; source: string; depositId?: string }
     | { kind: "payment"; source: string; evidence: Record<string, string> }
     | {
         kind: "transfer in" | "transfer out";
@@ -21,6 +21,17 @@ export type Fund = {
   conditions: string[];
   activity: Activity[];
 };
+
+export type DepositReference = {
+  id: string;
+  treasury: string;
+  token: string;
+  date: string;
+  amount: string;
+  source: string;
+};
+
+export type DepositSplit = { fundId: string; amount: string };
 
 function day(value: string) {
   if (
@@ -130,6 +141,70 @@ export function timeline(fund: Fund) {
             )
           : [],
     }));
+}
+
+export function allocateDeposit(
+  funds: Fund[],
+  deposit: DepositReference,
+  splits: DepositSplit[],
+): Fund[] {
+  for (const field of [
+    deposit.id,
+    deposit.treasury,
+    deposit.token,
+    deposit.amount,
+    deposit.source,
+  ])
+    required(field);
+  day(deposit.date);
+  const depositAmount = units(deposit.amount);
+  if (new URL(deposit.source).protocol !== "https:")
+    throw new Error("Use HTTPS source links.");
+  if (!Array.isArray(splits) || splits.length === 0)
+    throw new Error("Allocate the deposit to at least one fund.");
+
+  const priorAllocations = funds.flatMap((fund) =>
+    fund.activity.filter(
+      (record) => record.kind === "allocation" && record.depositId === deposit.id,
+    ),
+  );
+  const allocated = priorAllocations.reduce(
+    (total, record) => total + units(record.amount),
+    0n,
+  );
+  if (allocated > depositAmount)
+    throw new Error("Existing allocations exceed the deposit amount.");
+  const seenFunds = new Set<string>();
+  const additions = new Map<string, Activity>();
+  let newAmount = 0n;
+  for (const split of splits) {
+    const fund = funds.find((item) => item.id === split.fundId);
+    if (!fund || fund.treasury !== deposit.treasury || fund.token !== deposit.token)
+      throw new Error("Choose funds in the deposit's treasury and token.");
+    if (seenFunds.has(fund.id))
+      throw new Error("A deposit can only be split once per fund.");
+    seenFunds.add(fund.id);
+    const amount = units(split.amount);
+    newAmount += amount;
+    if (allocated + newAmount > depositAmount)
+      throw new Error("Allocations cannot exceed the deposit amount.");
+    const id = `deposit:${deposit.id}:${fund.id}`;
+    if (fund.activity.some((record) => record.id === id))
+      throw new Error("This deposit is already allocated to that fund.");
+    additions.set(fund.id, {
+      id,
+      date: deposit.date,
+      amount: split.amount,
+      kind: "allocation",
+      source: deposit.source,
+      depositId: deposit.id,
+    });
+  }
+
+  return funds.map((fund) => {
+    const record = additions.get(fund.id);
+    return record ? { ...fund, activity: [...fund.activity, record] } : fund;
+  });
 }
 
 export function statement(fund: Fund, start: string, end: string) {

@@ -1,12 +1,14 @@
 import { useState } from "react";
 import { downloadCsv } from "../lib/analytics";
 import {
+  allocateDeposit,
   displayUnits,
   parseFunds,
   previewTransfer,
   sponsorCsv,
   statement,
   timeline,
+  type DepositReference,
   type Fund,
 } from "../lib/restrictedFunds";
 
@@ -57,9 +59,25 @@ export function RestrictedFunds() {
   const [funds, setFunds] = useState(sample);
   const [json, setJson] = useState(JSON.stringify(sample, null, 2));
   const [error, setError] = useState("");
+  const [operationError, setOperationError] = useState("");
   const [revision, setRevision] = useState(0);
   const [selected, setSelected] = useState(sample[0].id);
+  const [operationSequence, setOperationSequence] = useState(1);
   const fund = funds.find((item) => item.id === selected)!;
+  const targets = funds.filter(
+    (item) =>
+      item.id !== fund.id &&
+      item.treasury === fund.treasury &&
+      item.token === fund.token,
+  );
+  const asOf = new Date().toISOString().slice(0, 10);
+
+  const updateFunds = (next: Fund[]) => {
+    setFunds(next);
+    setJson(JSON.stringify(next, null, 2));
+    setRevision((value) => value + 1);
+  };
+
   return (
     <section className="my-6 space-y-4 rounded-xl border border-zinc-800 p-5 text-sm">
       <h3 className="font-semibold">Restricted funds</h3>
@@ -68,6 +86,116 @@ export function RestrictedFunds() {
         These off-chain records do not lock treasury assets. Changes stay in
         this tab until reload.
       </p>
+      <div className="space-y-3 rounded-lg border border-zinc-800 p-4">
+        <h4 className="font-semibold">Allocate synthetic deposit</h4>
+        <p className="text-zinc-400">
+          Split an imported deposit reference between funds in the same treasury
+          and token.
+        </p>
+        {targets.length ? (
+          <form
+            className="flex flex-wrap items-end gap-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const data = new FormData(event.currentTarget);
+              const first = funds.find(
+                (item) => item.id === String(data.get("firstFund")),
+              )!;
+              const deposit: DepositReference = {
+                id: `synthetic-deposit-${operationSequence}`,
+                treasury: first.treasury,
+                token: first.token,
+                date: String(data.get("date")),
+                amount: String(data.get("depositAmount")),
+                source: `https://example.org/deposits/${operationSequence}`,
+              };
+              try {
+                updateFunds(
+                  allocateDeposit(funds, deposit, [
+                    {
+                      fundId: first.id,
+                      amount: String(data.get("firstAmount")),
+                    },
+                    {
+                      fundId: String(data.get("secondFund")),
+                      amount: String(data.get("secondAmount")),
+                    },
+                  ]),
+                );
+                setOperationSequence((value) => value + 1);
+                setOperationError("");
+              } catch (err) {
+                setOperationError((err as Error).message);
+              }
+            }}
+          >
+            <label>
+              Deposit amount ({fund.token})
+              <input
+                className={field}
+                name="depositAmount"
+                inputMode="decimal"
+                defaultValue="300"
+                required
+              />
+            </label>
+            <label>
+              First fund
+              <select className={field} name="firstFund" defaultValue={fund.id}>
+                <option value={fund.id}>{fund.purpose}</option>
+              </select>
+            </label>
+            <label>
+              First allocation ({fund.token})
+              <input
+                className={field}
+                name="firstAmount"
+                inputMode="decimal"
+                defaultValue="100"
+                required
+              />
+            </label>
+            <label>
+              Second fund
+              <select
+                className={field}
+                name="secondFund"
+                defaultValue={targets[0].id}
+              >
+                {targets.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.purpose}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Second allocation ({fund.token})
+              <input
+                className={field}
+                name="secondAmount"
+                inputMode="decimal"
+                defaultValue="200"
+                required
+              />
+            </label>
+            <label>
+              Deposit date
+              <input
+                className={field}
+                name="date"
+                type="date"
+                defaultValue={asOf}
+                required
+              />
+            </label>
+            <button className={button}>Allocate deposit</button>
+          </form>
+        ) : (
+          <p>No other fund uses this treasury and token.</p>
+        )}
+      </div>
+      {operationError && <p role="alert">{operationError}</p>}
       <details>
         <summary className="cursor-pointer text-emerald-400">
           Edit funds and evidence requirements
@@ -90,8 +218,7 @@ export function RestrictedFunds() {
             try {
               const next = parseFunds(json);
               setSelected(next[0].id);
-              setFunds(next);
-              setRevision((value) => value + 1);
+              updateFunds(next);
               setError("");
             } catch {
               setError(
