@@ -5,6 +5,8 @@
 // keeps its source treasury and asset, and corrections are new linked postings
 // so the original is never edited.
 
+import { createHash } from "node:crypto";
+
 const DECIMALS = 7;
 const UNIT = 10n ** BigInt(DECIMALS);
 const AMOUNT = /^-?\d+(\.\d{1,7})?$/;
@@ -49,18 +51,20 @@ function requireDate(value) {
 }
 
 export function createJournal() {
-  return { postings: [], reversals: {}, openingBatches: [] };
+  return { postings: [], reversals: {}, openingBatches: [], closedPeriods: {} };
 }
 
 function record(journal, input) {
   const id = requireText(input.id, "id");
+  const date = requireDate(input.date);
+  if (journal.closedPeriods[periodOf(date)]) fail(`period ${periodOf(date)} is closed`);
   if (journal.postings.some((posting) => posting.id === id)) fail(`duplicate posting id: ${id}`);
   if (!Array.isArray(input.lines) || input.lines.length === 0) fail("a posting needs at least one line");
   const posting = {
     id,
     treasury: requireText(input.treasury, "treasury"),
     asset: requireText(input.asset, "asset"),
-    date: requireDate(input.date),
+    date,
     memo: input.memo ?? "",
     lines: input.lines.map((line) =>
       Object.freeze({
@@ -151,4 +155,38 @@ export function importOpeningBalances(journal, batch) {
   const postings = inputs.map((input) => record(journal, input));
   journal.openingBatches.push(batchId);
   return postings;
+}
+
+// Checksum over everything posted in a period, independent of insert order.
+export function periodChecksum(journal, period) {
+  const rows = journal.postings
+    .filter((posting) => periodOf(posting.date) === period)
+    .map((posting) => ({
+      id: posting.id,
+      treasury: posting.treasury,
+      asset: posting.asset,
+      date: posting.date,
+      reverses: posting.reverses ?? null,
+      lines: posting.lines.map((line) => [line.account, line.category, line.amount]),
+    }))
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+}
+
+// Freeze a period. New postings dated inside it are rejected from then on, so
+// a fix has to be a linked reversal dated in an open period.
+export function closePeriod(journal, period, { closedAt } = {}) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) fail(`invalid period: ${period}`);
+  if (journal.closedPeriods[period]) fail(`period ${period} is already closed`);
+  const postingIds = journal.postings.filter((posting) => periodOf(posting.date) === period).map((posting) => posting.id);
+  const closed = { checksum: periodChecksum(journal, period), postingIds, closedAt: closedAt ?? null };
+  journal.closedPeriods[period] = closed;
+  return closed;
+}
+
+// A closed period is intact while its posting set still matches the checksum.
+export function verifyPeriod(journal, period) {
+  const closed = journal.closedPeriods[period];
+  if (!closed) fail(`period ${period} is not closed`);
+  return periodChecksum(journal, period) === closed.checksum;
 }

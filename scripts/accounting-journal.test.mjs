@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   addPosting,
+  closePeriod,
   createJournal,
   formatAmount,
   importOpeningBalances,
   parseAmount,
   reversePosting,
+  verifyPeriod,
 } from "./accounting-journal.mjs";
 
 // Synthetic fixture, no live treasury access needed.
@@ -103,4 +105,40 @@ test("an opening batch is applied only once", () => {
   importOpeningBalances(journal, openingBatch());
   assert.throws(() => importOpeningBalances(journal, openingBatch()), /already applied/);
   assert.equal(journal.postings.length, 2);
+});
+
+test("closing a period freezes its posting set under a checksum", () => {
+  const journal = sampleJournal();
+  const closed = closePeriod(journal, "2026-10", { closedAt: "2026-11-02" });
+  assert.deepEqual(closed.postingIds, ["p-1"]);
+  assert.match(closed.checksum, /^[0-9a-f]{64}$/);
+  assert.equal(verifyPeriod(journal, "2026-10"), true);
+  assert.throws(() => closePeriod(journal, "2026-10"), /already closed/);
+});
+
+test("edits to a closed period are rejected", () => {
+  const journal = sampleJournal();
+  closePeriod(journal, "2026-10");
+  assert.throws(
+    () =>
+      addPosting(journal, {
+        id: "late",
+        treasury: "GSYNTHTREASURY1",
+        asset: "USDC",
+        date: "2026-10-31",
+        lines: [{ account: "expenses:fees", amount: "1" }],
+      }),
+    /period 2026-10 is closed/,
+  );
+  assert.throws(() => reversePosting(journal, "p-1", { reason: "wrong payee" }), /period 2026-10 is closed/);
+  assert.equal(verifyPeriod(journal, "2026-10"), true);
+});
+
+test("a linked correction is allowed in an open period", () => {
+  const journal = sampleJournal();
+  closePeriod(journal, "2026-10");
+  const reversal = reversePosting(journal, "p-1", { reason: "wrong payee", date: "2026-11-03" });
+  assert.equal(reversal.reverses, "p-1");
+  assert.equal(journal.reversals["p-1"], "p-1-rev");
+  assert.equal(verifyPeriod(journal, "2026-10"), true);
 });
