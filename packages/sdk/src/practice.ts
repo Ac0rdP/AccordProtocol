@@ -384,3 +384,102 @@ export async function createWeightedApprovalExercise(
     },
   };
 }
+
+// ─── #1262: Revocation Exercise ──────────────────────────────────────────────
+
+export interface RevocationExerciseResult {
+  status: ProposalStatus;
+  approvalWeight: number;
+  requiredWeight: number;
+  /** True once accumulated approval weight meets the threshold again. */
+  quorumRestored: boolean;
+  explanation: string;
+}
+
+export interface RevocationExecuteResult extends RevocationExerciseResult {
+  executed: boolean;
+}
+
+export interface RevocationExercise {
+  readonly session: PracticeSession;
+  readonly proposalId: number;
+  approveAs(ownerAddress: string): Promise<RevocationExerciseResult>;
+  revokeAs(ownerAddress: string): Promise<RevocationExerciseResult>;
+  executeAs(ownerAddress: string): Promise<RevocationExecuteResult>;
+}
+
+/**
+ * Seeds a #1259 practice session where an owner can revoke an approval that
+ * took a proposal to Ready, dropping it back to Pending, then re-approve to
+ * restore quorum (#1262). Execution is only allowed once quorum is restored.
+ */
+export async function createRevocationExercise(
+  backingStorage?: KeyValueStorage,
+): Promise<RevocationExercise> {
+  const owners: PracticeOwner[] = FICTIONAL_PRACTICE_OWNERS.map((o) => ({ ...o, weight: 1 }));
+  const session = createPracticeSession({
+    sessionId: "revocation",
+    owners,
+    threshold: 2,
+    backingStorage,
+  });
+
+  await session.contract.createProposal(
+    owners[0].address,
+    [{ token: FICTIONAL_TOKEN, to: FICTIONAL_RECIPIENT, amount: 120_0000000n }],
+    "Practice revocation transfer: pay fictional vendor 120 USDC",
+    session.contract.now + 86_400n,
+  );
+  const proposalId = Number(await session.contract.getTotalProposals());
+
+  const read = async (explanation: string): Promise<RevocationExerciseResult> => {
+    const proposal = await session.contract.getProposal(proposalId);
+    const progress = await session.contract.getProposalApprovalProgress(proposalId);
+    return {
+      status: proposal.status,
+      approvalWeight: progress.approval_weight,
+      requiredWeight: session.threshold,
+      quorumRestored: progress.approval_weight >= session.threshold,
+      explanation,
+    };
+  };
+
+  return {
+    session,
+    proposalId,
+    async approveAs(ownerAddress: string): Promise<RevocationExerciseResult> {
+      await session.contract.approve(ownerAddress, proposalId);
+      const progress = await session.contract.getProposalApprovalProgress(proposalId);
+      const restored = progress.approval_weight >= session.threshold;
+      return read(
+        restored
+          ? `Quorum restored at ${progress.approval_weight}/${session.threshold}. The proposal is Ready and may now be executed.`
+          : `Approval recorded (${progress.approval_weight}/${session.threshold}). Still below quorum.`,
+      );
+    },
+    async revokeAs(ownerAddress: string): Promise<RevocationExerciseResult> {
+      await session.contract.revoke(ownerAddress, proposalId);
+      const progress = await session.contract.getProposalApprovalProgress(proposalId);
+      const restored = progress.approval_weight >= session.threshold;
+      return read(
+        restored
+          ? `Revocation left quorum intact (${progress.approval_weight}/${session.threshold}); the proposal is still Ready.`
+          : `Revoked. Weight dropped below quorum (${progress.approval_weight}/${session.threshold}); the proposal returns to Pending. Restore quorum before executing.`,
+      );
+    },
+    async executeAs(ownerAddress: string): Promise<RevocationExecuteResult> {
+      try {
+        await session.contract.execute(ownerAddress, proposalId);
+        const result = await read(
+          `Executed after quorum was restored (${session.threshold}/${session.threshold}).`,
+        );
+        return { ...result, executed: true };
+      } catch (error) {
+        const result = await read(
+          `Execution blocked: ${error instanceof Error ? error.message : String(error)}. Restore quorum before executing.`,
+        );
+        return { ...result, executed: false };
+      }
+    },
+  };
+}

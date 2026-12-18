@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createMemoryStorage,
   createPracticeSession,
+  createRevocationExercise,
   createTwoOfThreeExercise,
   createWeightedApprovalExercise,
   FICTIONAL_PRACTICE_OWNERS,
@@ -110,5 +111,43 @@ describe("Weighted approval exercise (#1261)", () => {
     expect(step3.status).toBe("Ready");
     expect(step3.explanation).toMatch(/Winning combination/i);
     exercise.session.assertNoLiveNetworkOrSigning();
+  });
+});
+
+describe("Revocation exercise (#1262)", () => {
+  it("returns a Ready proposal to Pending after revocation and only executes once quorum is restored", async () => {
+    const exercise = await createRevocationExercise();
+    const [alice, bob, carol] = exercise.session.owners;
+
+    // Two approvals take the proposal to Ready (2/2).
+    await exercise.approveAs(alice.address);
+    const ready = await exercise.approveAs(bob.address);
+    expect(ready.status).toBe("Ready");
+    expect(ready.quorumRestored).toBe(true);
+
+    // Bob revokes -> back to Pending, quorum gone.
+    const revoked = await exercise.revokeAs(bob.address);
+    expect(revoked.status).toBe("Pending");
+    expect(revoked.approvalWeight).toBe(1);
+    expect(revoked.quorumRestored).toBe(false);
+    expect(revoked.explanation).toMatch(/returns to Pending/i);
+
+    // Executing without restored quorum is blocked.
+    const blocked = await exercise.executeAs(carol.address);
+    expect(blocked.executed).toBe(false);
+    expect(blocked.status).toBe("Pending");
+
+    // Restore quorum, then execution succeeds.
+    await exercise.approveAs(carol.address);
+    const executed = await exercise.executeAs(carol.address);
+    expect(executed.executed).toBe(true);
+    expect(executed.status).toBe("Executed");
+    exercise.session.assertNoLiveNetworkOrSigning();
+  });
+
+  it("edge case: revoking an approval that was never made is rejected", async () => {
+    const exercise = await createRevocationExercise();
+    const [, , carol] = exercise.session.owners;
+    await expect(exercise.revokeAs(carol.address)).rejects.toThrow();
   });
 });
