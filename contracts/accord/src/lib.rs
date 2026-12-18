@@ -115,6 +115,15 @@ pub struct CreateRecurringParams {
     pub kind: RecurringKind,
 }
 
+/// Persisted anchor for continuous-stream piecewise accrual.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct StreamRateAnchor {
+    pub changed_at: u64,
+    pub accrued_before_change: i128,
+    pub rate_after_change: i128,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub enum EscrowReleaseMode {
@@ -558,6 +567,9 @@ pub struct ModifyRecurringParams {
     pub new_amount: Option<i128>,
     pub new_interval_secs: Option<u64>,
     pub new_end_time: Option<u64>,
+    pub new_total_cap: Option<i128>,
+    pub top_up_amount: Option<i128>,
+    pub new_stream_rate: Option<i128>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -594,6 +606,25 @@ pub struct Proposal {
     pub attachment_hash: Option<BytesN<32>>,
 }
 
+/// A persisted snapshot of a proposal after one amendment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalAmendment {
+    pub amendment_id: u32,
+    pub version: u32,
+    pub proposer: Address,
+    pub amended_by: Address,
+    pub timestamp: u64,
+    pub description: String,
+    pub deadline: u64,
+    pub kind: ProposalKind,
+    pub category: ProposalCategory,
+    pub previous_description: String,
+    pub previous_deadline: u64,
+    pub previous_kind: ProposalKind,
+    pub previous_category: ProposalCategory,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct ProposalSimulation {
@@ -608,6 +639,78 @@ pub struct ProposalSimulation {
     pub minimum_persistent_writes: u32,
     pub minimum_instance_writes: u32,
     pub emitted_events: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalComment {
+    pub id: u32,
+    pub author: Address,
+    pub text: String,
+    pub timestamp: u64,
+    pub reference_hash: Option<BytesN<32>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct DiscussionReference {
+    pub uri: String,
+    pub hash: Option<BytesN<32>>,
+    pub set_by: Address,
+    pub updated_at: u64,
+}
+
+/// Emitted after a proposal is amended before it reaches quorum.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalAmendedEvent {
+    pub id: u64,
+    pub amendment_id: u32,
+    pub amendment_version: u32,
+    pub proposer: Address,
+    pub amended_by: Address,
+    pub timestamp: u64,
+    pub description: String,
+    pub deadline: u64,
+    pub kind: ProposalKind,
+    pub category: ProposalCategory,
+    pub version: u32,
+}
+
+/// Emitted when a comment is added to a proposal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalCommentAddedEvent {
+    pub proposal_id: u64,
+    pub comment_id: u32,
+    pub author: Address,
+    pub text: String,
+    pub reference_hash: Option<BytesN<32>>,
+    pub timestamp: u64,
+    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
+    pub version: u32,
+}
+
+/// Emitted when a discussion reference is linked or updated on a proposal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalDiscussionReferenceSetEvent {
+    pub proposal_id: u64,
+    pub setter: Address,
+    pub uri: String,
+    pub hash: Option<BytesN<32>>,
+    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
+    pub version: u32,
+}
+
+/// Emitted when a discussion reference is cleared from a proposal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct ProposalDiscussionReferenceClearedEvent {
+    pub proposal_id: u64,
+    pub clearer: Address,
+    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
+    pub version: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1113,160 +1216,6 @@ pub struct YieldDepositedEvent {
 /// Emitted when a `YieldWithdraw` proposal is created.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
-pub struct YieldWithdrawProposedEvent {
-    pub proposal_id: u64,
-    pub proposer: Address,
-    pub venue: Address,
-    pub token: Address,
-    pub amount: i128,
-    pub min_return: i128,
-    pub position_id: u64,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a `YieldWithdraw` proposal executes successfully.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct YieldWithdrawnEvent {
-    pub proposal_id: u64,
-    pub executor: Address,
-    pub venue: Address,
-    pub token: Address,
-    pub amount: i128,
-    /// Actual tokens returned to the treasury.
-    pub recv_amount: i128,
-    pub position_id: u64,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a yield venue is added to or removed from the approved registry.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct YieldVenueChangedEvent {
-    pub venue: Address,
-    pub approved: bool,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a `CreatePullPayment` proposal executes and the request is opened.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct PullPaymentOpenedEvent {
-    pub request_id: u64,
-    pub proposer: Address,
-    pub claimant: Address,
-    pub token: Address,
-    pub amount: i128,
-    pub expires_at: u64,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a claimant successfully claims a pull-payment request.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct PullPaymentClaimedEvent {
-    pub request_id: u64,
-    pub claimant: Address,
-    pub token: Address,
-    pub amount: i128,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a `CancelPullPayment` proposal executes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct PullPaymentCancelledEvent {
-    pub request_id: u64,
-    pub executor: Address,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when reconciliation metadata is attached to a proposal.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct PaymentMetadataSetEvent {
-    pub proposal_id: u64,
-    pub setter: Address,
-    pub metadata: PaymentMetadata,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct FrozenEvent {
-    pub guardian: Address,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-/// Emitted when a `DexSwap` proposal is successfully executed. Records both
-/// the requested parameters and the actual output reported by the router so
-/// indexers and auditors can track realised slippage.
-pub struct DexSwapExecutedEvent {
-    pub proposal_id: u64,
-    pub executor: Address,
-    pub router: Address,
-    pub path: Vec<Address>,
-    pub send_amount: i128,
-    pub min_recv: i128,
-    /// Actual amount of output token returned by the router.
-    pub recv_amount: i128,
-    pub destination: Address,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct DexRouterChangedEvent {
-    pub router: Address,
-    pub approved: bool,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a `YieldDeposit` proposal is created.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct YieldDepositProposedEvent {
-    pub proposal_id: u64,
-    pub proposer: Address,
-    pub venue: Address,
-    pub token: Address,
-    pub amount: i128,
-    pub position_id: u64,
-    pub kind: YieldVenueKind,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a `YieldDeposit` proposal executes successfully.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
-pub struct YieldDepositedEvent {
-    pub proposal_id: u64,
-    pub executor: Address,
-    pub venue: Address,
-    pub token: Address,
-    pub amount: i128,
-    pub position_id: u64,
-    pub kind: YieldVenueKind,
-    /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
-    pub version: u32,
-}
-
-/// Emitted when a `YieldWithdraw` proposal is created.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[contracttype]
 pub struct RecurringStreamClaimedEvent {
     pub schedule_id: u64,
     pub recipient: Address,
@@ -1579,6 +1528,13 @@ pub struct RecurringPaymentModifiedEvent {
     pub new_interval: u64,
     pub previous_end_time: u64,
     pub new_end_time: u64,
+    pub previous_total_cap: i128,
+    pub new_total_cap: i128,
+    pub top_up_amount: i128,
+    pub remaining_after: i128,
+    pub previous_stream_rate: i128,
+    pub new_stream_rate: i128,
+    pub accrued_before_change: i128,
     /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
     pub version: u32,
 }
@@ -1955,6 +1911,37 @@ pub enum ContractError {
     TooManyBatchActions = 128,
     /// Thrown when a batch contains an unsupported nested batch.
     InvalidBatchAction = 129,
+    // ── #945: Proposal comments & discussions ──
+    /// Comment cannot be empty.
+    EmptyComment = 130,
+    /// Comment text exceeds maximum allowed length.
+    CommentTooLong = 131,
+    /// Proposal comment limit reached.
+    TooManyComments = 132,
+    /// Discussion reference URI is invalid.
+    InvalidDiscussionReference = 133,
+    /// Discussion reference URI exceeds maximum allowed length.
+    DiscussionReferenceTooLong = 134,
+    ProposalAlreadyReady = 135,
+    TooManyAmendments = 136,
+    AmendmentNoChanges = 137,
+    AmendmentUnsupported = 138,
+    ProposalAmendmentLimitReached = 139,
+    ProposalAmendedAfterQuorum = 140,
+    /// Recurring top-up amount must be positive.
+    InvalidRecurringTopUp = 141,
+    /// A recurring cap cannot be set below the amount already disbursed.
+    RecurringCapBelowDisbursed = 142,
+    /// A recurring cap/top-up would overflow an i128 amount.
+    RecurringCapArithmeticOverflow = 143,
+    /// A recurring cap/top-up proposal changes no limit.
+    RecurringTopUpNoChanges = 144,
+    /// Stream rate must be positive.
+    InvalidStreamRate = 145,
+    /// Stream top-up or rate change must target a continuous stream.
+    StreamScheduleRequired = 146,
+    /// A stream rate proposal changes no rate.
+    StreamRateUnchanged = 147,
 }
 
 // ─── Storage Keys ────────────────────────────────────────────────────────────
@@ -1973,6 +1960,82 @@ fn owners_key() -> Symbol {
 
 fn next_id_key() -> Symbol {
     symbol_short!("NEXT")
+}
+
+pub const MAX_COMMENT_LEN: u32 = 500;
+pub const MAX_COMMENTS_PER_PROPOSAL: u32 = 50;
+pub const MAX_DISCUSSION_URI_LEN: u32 = 300;
+pub const MAX_PROPOSAL_AMENDMENTS: u32 = 50;
+
+fn comments_key(proposal_id: u64) -> (Symbol, u64) {
+    (symbol_short!("PCOMM"), proposal_id)
+}
+
+fn discussion_ref_key(proposal_id: u64) -> (Symbol, u64) {
+    (symbol_short!("PDISC"), proposal_id)
+}
+
+fn amendments_key(proposal_id: u64) -> (Symbol, u64) {
+    (symbol_short!("PAMD"), proposal_id)
+}
+
+fn read_amendments(env: &Env, proposal_id: u64) -> Vec<ProposalAmendment> {
+    let key = amendments_key(proposal_id);
+    if let Some(amendments) =
+        env.storage().persistent().get::<_, Vec<ProposalAmendment>>(&key)
+    {
+        bump_persistent(env, &key);
+        amendments
+    } else {
+        Vec::new(env)
+    }
+}
+
+fn write_amendments(env: &Env, proposal_id: u64, amendments: &Vec<ProposalAmendment>) {
+    let key = amendments_key(proposal_id);
+    env.storage().persistent().set(&key, amendments);
+    bump_persistent(env, &key);
+    bump_instance(env);
+}
+
+fn read_comments(env: &Env, proposal_id: u64) -> Vec<ProposalComment> {
+    let key = comments_key(proposal_id);
+    if let Some(comments) = env.storage().persistent().get::<_, Vec<ProposalComment>>(&key) {
+        bump_persistent(env, &key);
+        comments
+    } else {
+        Vec::new(env)
+    }
+}
+
+fn write_comments(env: &Env, proposal_id: u64, comments: &Vec<ProposalComment>) {
+    let key = comments_key(proposal_id);
+    env.storage().persistent().set(&key, comments);
+    bump_persistent(env, &key);
+    bump_instance(env);
+}
+
+fn read_discussion_reference(env: &Env, proposal_id: u64) -> Option<DiscussionReference> {
+    let key = discussion_ref_key(proposal_id);
+    if let Some(reference) = env.storage().persistent().get::<_, DiscussionReference>(&key) {
+        bump_persistent(env, &key);
+        Some(reference)
+    } else {
+        None
+    }
+}
+
+fn write_discussion_reference(env: &Env, proposal_id: u64, reference: &DiscussionReference) {
+    let key = discussion_ref_key(proposal_id);
+    env.storage().persistent().set(&key, reference);
+    bump_persistent(env, &key);
+    bump_instance(env);
+}
+
+fn clear_discussion_reference_internal(env: &Env, proposal_id: u64) {
+    let key = discussion_ref_key(proposal_id);
+    env.storage().persistent().remove(&key);
+    bump_instance(env);
 }
 
 fn proposal_key(id: u64) -> (Symbol, u64) {
@@ -2117,16 +2180,21 @@ pub const DEFAULT_OWNER_ROLES: [Role; 3] = [Role::Proposer, Role::Approver, Role
 /// Version 4 adds the per-asset outflow pause index.
 /// Version 5 adds the staged-upgrade record.
 /// Version 6 adds atomic multi-action batch proposals.
-const STORAGE_SCHEMA_VERSION: u32 = 6;
+/// Version 7 adds proposal comments and discussion references.
+/// Version 8 adds append-only proposal amendment history.
+/// Version 9 adds recurring-payment cap/top-up modification parameters.
+/// Version 10 adds stream-rate anchor storage for piecewise continuous accrual.
+const STORAGE_SCHEMA_VERSION: u32 = 10;
 
 /// Every storage layout this contract can read or migrate to. `0` is the
 /// pre-versioning legacy layout, `1` added weighted governance/RBAC, `2` added
 /// scoped freezes, guardian-quorum recovery requests, and the rotation proposal
 /// kind, `3` added the incoming delegated-weight index, `4` added the
-/// per-asset outflow pause index, `5` added the staged-upgrade record, and `6`
-/// added atomic multi-action batch proposals. A version outside this list is
-/// unknown and must be refused.
-pub const SUPPORTED_STORAGE_VERSIONS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
+/// per-asset outflow pause index, `5` added the staged-upgrade record, `6`
+/// added atomic multi-action batch proposals, and `7` added proposal comments
+/// and discussion references. A version outside this list is unknown and must
+/// be refused.
+pub const SUPPORTED_STORAGE_VERSIONS: [u32; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 /// Minimum delay between a `RotateOwner` proposal reaching quorum and its
 /// activation. Gives the existing owner key time to object before handoff.
@@ -2153,7 +2221,11 @@ const MAX_GUARDIANS: u32 = 10;
 ///       list remains available in `ProposalCreatedEvent` and on-chain state.
 ///   3 — adds abstention events and participation fields to the abstention
 ///       views. Abstentions are participation records and never approval weight.
-pub const EVENT_SCHEMA_VERSION: u32 = 3;
+///   4 — adds proposal-comment and discussion-reference events.
+///   5 — adds proposal amendment events.
+///   6 — adds recurring cap/top-up fields to modification events.
+///   7 — adds continuous-stream rate-change and preserved-accrual fields.
+pub const EVENT_SCHEMA_VERSION: u32 = 7;
 
 fn max_single_owner_weight_pct_key() -> Symbol {
     symbol_short!("MAXOWNP")
@@ -2239,39 +2311,6 @@ fn escrow_reserved_key(token: &Address) -> (Symbol, Address) {
 /// A router address is stored as `(DXRTR, router_addr) → bool`.
 fn dex_router_approved_key(router: &Address) -> (Symbol, Address) {
     (symbol_short!("DXRTR"), router.clone())
-}
-
-/// Persistent key for the approved yield venue registry.
-/// A venue address is stored as `(YVENUE, venue_addr) → bool`.
-fn yield_venue_approved_key(venue: &Address) -> (Symbol, Address) {
-    (symbol_short!("YVENUE"), venue.clone())
-}
-
-/// Persistent key for an open yield position record.
-/// Stored as `(YPOS, position_id) → YieldPosition`.
-fn yield_position_key(position_id: u64) -> (Symbol, u64) {
-    (symbol_short!("YPOS"), position_id)
-}
-
-/// Persistent key for a pull-payment request record.
-/// Stored as `(PULLREQ, request_id) → PullPaymentRequest`.
-fn pull_payment_key(request_id: u64) -> (Symbol, u64) {
-    (symbol_short!("PULLREQ"), request_id)
-}
-
-/// Instance key for the next pull-payment request ID counter.
-fn pull_payment_next_id_key() -> Symbol {
-    symbol_short!("PRNEXT")
-}
-
-/// Persistent key for payment metadata attached to a proposal.
-/// Stored as `(PAYMETA, proposal_id) → PaymentMetadata`.
-fn payment_metadata_key(proposal_id: u64) -> (Symbol, u64) {
-    (symbol_short!("PAYMETA"), proposal_id)
-}
-
-fn checked_weight_add(a: u32, b: u32) -> Result<u32, ContractError> {
-    a.checked_add(b).ok_or(ContractError::ArithmeticError)
 }
 
 /// Persistent key for the approved yield venue registry.
@@ -2410,6 +2449,29 @@ fn active_recur_count_key() -> Symbol {
     symbol_short!("ACTREC")
 }
 
+fn stream_anchor_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("SANCH"), id)
+}
+
+fn read_stream_anchor(env: &Env, id: u64) -> Option<StreamRateAnchor> {
+    let key = stream_anchor_key(id);
+    if let Some(anchor) =
+        env.storage().persistent().get::<_, StreamRateAnchor>(&key)
+    {
+        bump_persistent(env, &key);
+        Some(anchor)
+    } else {
+        None
+    }
+}
+
+fn write_stream_anchor(env: &Env, id: u64, anchor: &StreamRateAnchor) {
+    let key = stream_anchor_key(id);
+    env.storage().persistent().set(&key, anchor);
+    bump_persistent(env, &key);
+    bump_instance(env);
+}
+
 fn read_recurring_payment(env: &Env, id: u64) -> Result<RecurringPayment, ContractError> {
     let key = recur_key(id);
     let schedule: RecurringPayment = env
@@ -2473,6 +2535,60 @@ fn derive_recurring_status(env: &Env, schedule: &RecurringPayment) -> RecurringS
     }
 
     RecurringStatus::Active
+}
+
+fn recurring_remaining(schedule: &RecurringPayment) -> i128 {
+    if schedule.total_cap <= 0 {
+        i128::MAX
+    } else {
+        schedule
+            .total_cap
+            .saturating_sub(schedule.total_disbursed)
+            .max(0)
+    }
+}
+
+fn apply_recurring_cap_changes(
+    schedule: &RecurringPayment,
+    new_total_cap: &Option<i128>,
+    top_up_amount: &Option<i128>,
+) -> Result<i128, ContractError> {
+    let mut new_cap = schedule.total_cap;
+
+    if let Some(cap) = new_total_cap {
+        if *cap < 0 {
+            return Err(ContractError::InvalidCap);
+        }
+        if *cap == schedule.total_cap {
+            return Err(ContractError::RecurringTopUpNoChanges);
+        }
+        if *cap > 0 && *cap < schedule.total_disbursed {
+            return Err(ContractError::RecurringCapBelowDisbursed);
+        }
+        if *cap > schedule.total_cap {
+            new_cap = *cap;
+        } else if *cap != schedule.total_cap {
+            return Err(ContractError::InvalidCap);
+        }
+    }
+
+    if let Some(top_up) = top_up_amount {
+        if *top_up < MIN_AMOUNT {
+            return Err(ContractError::InvalidRecurringTopUp);
+        }
+        if new_cap == 0 {
+            new_cap = schedule
+                .total_disbursed
+                .checked_add(*top_up)
+                .ok_or(ContractError::RecurringCapArithmeticOverflow)?;
+        } else {
+            new_cap = new_cap
+                .checked_add(*top_up)
+                .ok_or(ContractError::RecurringCapArithmeticOverflow)?;
+        }
+    }
+
+    Ok(new_cap)
 }
 
 // ─── Storage Helpers ─────────────────────────────────────────────────────────
@@ -3895,126 +4011,6 @@ fn yield_venue_is_approved(env: &Env, venue: &Address) -> bool {
     env.storage().persistent().get(&key).unwrap_or(false)
 }
 
-fn write_yield_venue_approved(env: &Env, venue: &Address, approved: bool) {
-    let key = yield_venue_approved_key(venue);
-    if approved {
-        env.storage().persistent().set(&key, &true);
-        bump_persistent(env, &key);
-    } else {
-        env.storage().persistent().remove(&key);
-    }
-}
-
-fn read_yield_position(env: &Env, position_id: u64) -> Option<YieldPosition> {
-    let key = yield_position_key(position_id);
-    env.storage().persistent().get(&key)
-}
-
-fn write_yield_position(env: &Env, position: &YieldPosition) {
-    let key = yield_position_key(position.id);
-    env.storage().persistent().set(&key, position);
-    bump_persistent(env, &key);
-}
-
-fn remove_yield_position(env: &Env, position_id: u64) {
-    let key = yield_position_key(position_id);
-    env.storage().persistent().remove(&key);
-}
-
-fn read_next_pull_payment_id(env: &Env) -> u64 {
-    env.storage()
-        .instance()
-        .get(&pull_payment_next_id_key())
-        .unwrap_or(1_u64)
-}
-
-fn write_next_pull_payment_id(env: &Env, id: u64) {
-    env.storage()
-        .instance()
-        .set(&pull_payment_next_id_key(), &id);
-    bump_instance(env);
-}
-
-fn read_pull_payment(env: &Env, request_id: u64) -> Option<PullPaymentRequest> {
-    let key = pull_payment_key(request_id);
-    env.storage().persistent().get(&key)
-}
-
-fn write_pull_payment(env: &Env, req: &PullPaymentRequest) {
-    let key = pull_payment_key(req.id);
-    env.storage().persistent().set(&key, req);
-    bump_persistent(env, &key);
-}
-
-/// Derives the current status of a pull-payment request, taking the ledger
-/// timestamp into account. A stored `Open` request whose `expires_at` has
-/// passed is treated as `Expired` without any on-chain write.
-fn derive_pull_payment_status(env: &Env, req: &PullPaymentRequest) -> PullPaymentStatus {
-    match &req.status {
-        PullPaymentStatus::Open => {
-            if env.ledger().timestamp() >= req.expires_at {
-                PullPaymentStatus::Expired
-            } else {
-                PullPaymentStatus::Open
-            }
-        }
-        other => other.clone(),
-    }
-}
-
-fn read_payment_metadata(env: &Env, proposal_id: u64) -> Option<PaymentMetadata> {
-    let key = payment_metadata_key(proposal_id);
-    env.storage().persistent().get(&key)
-}
-
-fn write_payment_metadata(env: &Env, proposal_id: u64, metadata: &PaymentMetadata) {
-    let key = payment_metadata_key(proposal_id);
-    env.storage().persistent().set(&key, metadata);
-    bump_persistent(env, &key);
-}
-
-fn remove_payment_metadata(env: &Env, proposal_id: u64) {
-    let key = payment_metadata_key(proposal_id);
-    env.storage().persistent().remove(&key);
-}
-
-/// Validates that each set string field is non-empty and within
-/// `MAX_DESCRIPTION_LEN`. `None` fields are always valid (meaning "not set").
-fn validate_payment_metadata(metadata: &PaymentMetadata) -> Result<(), ContractError> {
-    if let Some(ref inv) = metadata.invoice_id {
-        if inv.is_empty() || inv.len() > MAX_DESCRIPTION_LEN {
-            return Err(ContractError::MetadataTooLong);
-        }
-    }
-    if let Some(ref ext) = metadata.external_ref {
-        if ext.is_empty() || ext.len() > MAX_DESCRIPTION_LEN {
-            return Err(ContractError::MetadataTooLong);
-        }
-    }
-    if let Some(ref m) = metadata.memo {
-        if m.is_empty() || m.len() > MAX_DESCRIPTION_LEN {
-            return Err(ContractError::MetadataTooLong);
-        }
-    }
-    Ok(())
-}
-
-/// Validates all tokens in a DEX swap path against the asset registry.
-fn validate_swap_path(env: &Env, path: &Vec<Address>) -> Result<(), ContractError> {
-    if path.len() < 2 {
-        return Err(ContractError::InvalidSwapPath);
-    }
-    for token_addr in path.iter() {
-        validate_token(env, &token_addr)?;
-    }
-    Ok(())
-}
-
-fn yield_venue_is_approved(env: &Env, venue: &Address) -> bool {
-    let key = yield_venue_approved_key(venue);
-    env.storage().persistent().get(&key).unwrap_or(false)
-}
-
 /// Resolves an asset reference into the token address it stands for.
 ///
 /// `AssetReference::Address` is used as is, `AssetReference::Classic` is
@@ -4133,7 +4129,11 @@ fn write_spend_policy(env: &Env, policy: &SpendPolicy) {
     bump_persistent(env, &key);
 }
 
-fn continuous_stream_accrued(schedule: &RecurringPayment, now: u64) -> Result<i128, ContractError> {
+fn continuous_stream_accrued(
+    env: &Env,
+    schedule: &RecurringPayment,
+    now: u64,
+) -> Result<i128, ContractError> {
     let cliff_time = if schedule.cliff_time > 0 {
         schedule.cliff_time
     } else {
@@ -4144,6 +4144,23 @@ fn continuous_stream_accrued(schedule: &RecurringPayment, now: u64) -> Result<i1
     }
     if schedule.end_time <= schedule.start_time {
         return Err(ContractError::InvalidSchedule);
+    }
+
+    if let Some(anchor) = read_stream_anchor(env, schedule.id) {
+        if now <= anchor.changed_at {
+            return Ok(anchor.accrued_before_change);
+        }
+        let effective_now = now.min(schedule.end_time);
+        let elapsed = i128::try_from(effective_now.saturating_sub(anchor.changed_at))
+            .map_err(|_| ContractError::ArithmeticError)?;
+        let after = elapsed
+            .checked_mul(anchor.rate_after_change)
+            .and_then(|n| anchor.accrued_before_change.checked_add(n))
+            .ok_or(ContractError::ArithmeticError)?;
+        if schedule.total_cap > 0 {
+            return Ok(after.min(schedule.total_cap));
+        }
+        return Ok(after);
     }
 
     let end = now.min(schedule.end_time);
@@ -6055,7 +6072,7 @@ impl AccordContract {
         if now < schedule.start_time || (schedule.cliff_time > 0 && now < schedule.cliff_time) {
             return Err(ContractError::RecurringIntervalNotElapsed);
         }
-        let accrued = continuous_stream_accrued(&schedule, now)?;
+        let accrued = continuous_stream_accrued(&env, &schedule, now)?;
         if accrued <= schedule.total_disbursed {
             return Err(ContractError::RecurringPaymentComplete);
         }
@@ -7165,29 +7182,47 @@ impl AccordContract {
         read_last_rebalance(&env)
     }
 
-    /// One-time migration that stamps storage schema to version 7 for legacy
-    /// deployments.
+    /// Migrates schema version 6 to version 7, adding comments and discussion
+    /// references. No backfill is required because missing keys read as empty.
+    pub fn migrate_to_v7(
+        env: Env,
+        approvers: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        let current = read_storage_version(&env);
+        Self::migrate_storage(env, approvers, current, 7)
+    }
+
+    pub fn migrate_to_v8(
+        env: Env,
+        approvers: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        let current = read_storage_version(&env);
+        Self::migrate_storage(env, approvers, current, 8)
+    }
+
+    pub fn migrate_to_v9(
+        env: Env,
+        approvers: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        let current = read_storage_version(&env);
+        Self::migrate_storage(env, approvers, current, 9)
+    }
+
+    pub fn migrate_to_v10(
+        env: Env,
+        approvers: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        let current = read_storage_version(&env);
+        Self::migrate_storage(env, approvers, current, 10)
+    }
+
+    /// Compatibility alias for deployments that used the earlier migration
+    /// entrypoint name.
     pub fn migrate_to_odr(
         env: Env,
         approvers: Vec<Address>,
     ) -> Result<(), ContractError> {
-        if !is_initialized(&env) {
-            return Err(ContractError::NotInitialized);
-        }
-        if read_storage_version(&env) >= 7 {
-            return Err(ContractError::AlreadyMigrated);
-        }
-        require_weighted_approvers(&env, &approvers)?;
-        write_storage_version(&env);
-        env.events().publish(
-            (Symbol::new(&env, "odr_migrated"),),
-            GovernanceMigratedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                owner_count: read_owners_map(&env)?.len(),
-                total_weight: read_total_weight(&env),
-            },
-        );
-        Ok(())
+        Self::migrate_to_v7(env, approvers)
     }
     /// Records `ready_at` the first time the threshold is crossed.
     pub fn approve(env: Env, approver: Address, proposal_id: u64) -> Result<(), ContractError> {
@@ -7197,708 +7232,6 @@ impl AccordContract {
             require_owner_and_weight(&env, &approver)?
         };
         require_not_frozen(&env)?;
-        let mut proposal = read_proposal(&env, proposal_id)?;
-
-        // Refresh derived status so an already-expired proposal is caught here.
-        proposal.status = derive_status(&env, &proposal);
-
-    /// Creates a proposal to execute a governed DEX path-payment swap.
-    ///
-    /// At execution the multisig contract calls `swap_exact_tokens_for_tokens`
-    /// on the given `router` contract, selling `send_amount` of `path[0]` for
-    /// `path[last]` with a minimum output of `min_recv`. The output is sent to
-    /// `destination` (or the contract itself when `None`).
-    ///
-    /// # Validation at creation
-    /// - `path` must have at least 2 entries.
-    /// - All tokens in `path` are validated against the asset registry.
-    /// - `router` must be in the approved-router registry.
-    /// - `send_amount` ≥ `MIN_AMOUNT` and `min_recv` ≥ 1.
-    /// - `swap_deadline` must be in the future and within `MAX_PROPOSAL_DURATION`.
-    pub fn create_dex_swap_proposal(
-        env: Env,
-        proposer: Address,
-        params: DexSwapParams,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if params.send_amount < MIN_AMOUNT {
-            return Err(ContractError::InvalidAmount);
-        }
-        if params.min_recv < 1 {
-            return Err(ContractError::InvalidAmount);
-        }
-
-        // Path must have at least 2 entries and all tokens must be valid.
-        validate_swap_path(&env, &params.path)?;
-
-        // Router must be in the governance-approved registry.
-        if !dex_router_is_approved(&env, &params.router) {
-            return Err(ContractError::Unauthorized);
-        }
-
-        // swap_deadline must be in the future and within the proposal window.
-        let now = env.ledger().timestamp();
-        if params.swap_deadline <= now {
-            return Err(ContractError::InvalidSwapDeadline);
-        }
-        if params.swap_deadline - now > MAX_PROPOSAL_DURATION {
-            return Err(ContractError::InvalidSwapDeadline);
-        }
-
-        // Destination (if set) must not be the contract itself to prevent
-        // double-accounting of treasury inflows via misrouted governance.
-        // `None` explicitly means "treasury self-rebalance" and is allowed.
-        if let Some(ref dest) = params.destination {
-            if dest == &env.current_contract_address() {
-                return Err(ContractError::InvalidRecipient);
-            }
-        }
-
-        let id = create_governance_proposal(
-            &env,
-            proposer.clone(),
-            ProposalKind::DexSwap(params.clone()),
-            description,
-            deadline,
-        )?;
-
-        env.events().publish(
-            (symbol_short!("dex_prop"),),
-            DexSwapProposedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                proposal_id: id,
-                proposer,
-                router: params.router,
-                path: params.path,
-                send_amount: params.send_amount,
-                min_recv: params.min_recv,
-                destination: params.destination,
-                swap_deadline: params.swap_deadline,
-            },
-        );
-
-        Ok(id)
-    }
-
-    /// Creates a governance proposal to add a DEX router to the approved registry.
-    ///
-    /// A router address must be approved before it can be referenced in a
-    /// `DexSwap` proposal. This guards against governance being tricked into
-    /// swapping through a malicious router.
-    pub fn create_add_dex_router_proposal(
-        env: Env,
-        proposer: Address,
-        router: Address,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if dex_router_is_approved(&env, &router) {
-            return Err(ContractError::AssetRegistryState);
-        }
-
-        create_governance_proposal(
-            &env,
-            proposer,
-            ProposalKind::AddDexRouter(router),
-            description,
-            deadline,
-        )
-    }
-
-    /// Creates a governance proposal to remove a DEX router from the approved registry.
-    pub fn create_remove_dex_router_proposal(
-        env: Env,
-        proposer: Address,
-        router: Address,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if !dex_router_is_approved(&env, &router) {
-            return Err(ContractError::AssetRegistryState);
-        }
-
-        create_governance_proposal(
-            &env,
-            proposer,
-            ProposalKind::RemoveDexRouter(router),
-            description,
-            deadline,
-        )
-    }
-
-    /// Returns `true` if the given router address is in the governance-approved
-    /// DEX router registry.
-    pub fn is_dex_router_approved(env: Env, router: Address) -> bool {
-        dex_router_is_approved(&env, &router)
-    }
-
-    // ─── Yield Allocation ────────────────────────────────────────────────────
-
-    /// Creates a governance proposal to add a yield venue to the approved registry.
-    ///
-    /// A venue must be approved before it can be referenced in a
-    /// `YieldDeposit` or `YieldWithdraw` proposal.
-    pub fn create_add_yield_venue_proposal(
-        env: Env,
-        proposer: Address,
-        venue: Address,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if yield_venue_is_approved(&env, &venue) {
-            return Err(ContractError::AssetRegistryState);
-        }
-
-        create_governance_proposal(
-            &env,
-            proposer,
-            ProposalKind::AddYieldVenue(venue),
-            description,
-            deadline,
-        )
-    }
-
-    /// Creates a governance proposal to remove a yield venue from the approved registry.
-    pub fn create_remove_yield_venue_proposal(
-        env: Env,
-        proposer: Address,
-        venue: Address,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if !yield_venue_is_approved(&env, &venue) {
-            return Err(ContractError::AssetRegistryState);
-        }
-
-        create_governance_proposal(
-            &env,
-            proposer,
-            ProposalKind::RemoveYieldVenue(venue),
-            description,
-            deadline,
-        )
-    }
-
-    /// Creates a proposal to deposit treasury tokens into an approved yield venue.
-    ///
-    /// # Validation at creation
-    /// - `venue` must be in the approved venue registry.
-    /// - `token` must pass the asset registry check.
-    /// - `amount` ≥ `MIN_AMOUNT`.
-    /// - `position_id` must not already be open (no existing `YieldPosition`).
-    pub fn create_yield_deposit_proposal(
-        env: Env,
-        proposer: Address,
-        params: YieldAllocationParams,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if params.amount < MIN_AMOUNT {
-            return Err(ContractError::InvalidAmount);
-        }
-        if !yield_venue_is_approved(&env, &params.venue) {
-            return Err(ContractError::YieldVenueNotApproved);
-        }
-        validate_token(&env, &params.token)?;
-        if read_yield_position(&env, params.position_id).is_some() {
-            return Err(ContractError::YieldPositionAlreadyOpen);
-        }
-
-        let id = create_governance_proposal(
-            &env,
-            proposer.clone(),
-            ProposalKind::YieldDeposit(params.clone()),
-            description,
-            deadline,
-        )?;
-
-        env.events().publish(
-            (symbol_short!("y_dprop"),),
-            YieldDepositProposedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                proposal_id: id,
-                proposer,
-                venue: params.venue,
-                token: params.token,
-                amount: params.amount,
-                position_id: params.position_id,
-                kind: params.kind,
-            },
-        );
-
-        Ok(id)
-    }
-
-    /// Creates a proposal to withdraw tokens from a yield venue back to the treasury.
-    ///
-    /// # Validation at creation
-    /// - `venue` must be in the approved venue registry.
-    /// - `token` must pass the asset registry check.
-    /// - `amount` ≥ `MIN_AMOUNT`.
-    /// - `min_return` ≥ 1.
-    /// - `position_id` must reference an existing open `YieldPosition`.
-    /// - The position's recorded `venue` and `token` must match `params`.
-    pub fn create_yield_withdraw_proposal(
-        env: Env,
-        proposer: Address,
-        params: YieldAllocationParams,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if params.amount < MIN_AMOUNT {
-            return Err(ContractError::InvalidAmount);
-        }
-        if params.min_return < 1 {
-            return Err(ContractError::InvalidAmount);
-        }
-        if !yield_venue_is_approved(&env, &params.venue) {
-            return Err(ContractError::YieldVenueNotApproved);
-        }
-        validate_token(&env, &params.token)?;
-
-        let position = read_yield_position(&env, params.position_id)
-            .ok_or(ContractError::YieldPositionNotFound)?;
-        if position.venue != params.venue || position.token != params.token {
-            return Err(ContractError::Unauthorized);
-        }
-
-        let id = create_governance_proposal(
-            &env,
-            proposer.clone(),
-            ProposalKind::YieldWithdraw(params.clone()),
-            description,
-            deadline,
-        )?;
-
-        env.events().publish(
-            (symbol_short!("y_wprop"),),
-            YieldWithdrawProposedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                proposal_id: id,
-                proposer,
-                venue: params.venue,
-                token: params.token,
-                amount: params.amount,
-                min_return: params.min_return,
-                position_id: params.position_id,
-            },
-        );
-
-        Ok(id)
-    }
-
-    /// Returns the open `YieldPosition` for the given `position_id`, or `None`
-    /// if no position with that ID exists.
-    pub fn get_yield_position(env: Env, position_id: u64) -> Option<YieldPosition> {
-        read_yield_position(&env, position_id)
-    }
-
-    /// Returns `true` if the given venue address is in the governance-approved
-    /// yield venue registry.
-    pub fn is_yield_venue_approved(env: Env, venue: Address) -> bool {
-        yield_venue_is_approved(&env, &venue)
-    }
-
-    /// One-time migration that stamps storage schema to version 3 for legacy
-    /// deployments, confirming the yield venue registry keys are in use.
-    ///
-    /// This is a no-op beyond bumping the version marker: the `YVENUE` and
-    /// `YPOS` registries start empty on every deployment so there is no data
-    /// to backfill. Returns `AlreadyMigrated` if the deployment is already
-    /// at schema version ≥ 3.
-    pub fn migrate_to_yield_allocation(
-        env: Env,
-        approvers: Vec<Address>,
-    ) -> Result<(), ContractError> {
-        if !is_initialized(&env) {
-            return Err(ContractError::NotInitialized);
-        }
-        if read_storage_version(&env) >= 3 {
-            return Err(ContractError::AlreadyMigrated);
-        }
-
-        require_weighted_approvers(&env, &approvers)?;
-
-        write_storage_version(&env);
-
-        env.events().publish(
-            (Symbol::new(&env, "yield_migrated"),),
-            GovernanceMigratedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                owner_count: read_owners_map(&env)?.len(),
-                total_weight: read_total_weight(&env),
-            },
-        );
-        Ok(())
-    }
-
-    // ─── Pull-Payment Requests ────────────────────────────────────────────────
-
-    /// Creates a governance proposal to open a pull-payment request.
-    ///
-    /// When executed, the request is recorded as `Open` and the designated
-    /// `claimant` may call `claim_pull_payment` at any time before
-    /// `params.expires_at` to receive `params.amount` of `params.token`.
-    ///
-    /// # Validation at creation
-    /// - `claimant` must not be the contract itself.
-    /// - `token` must pass the asset registry check.
-    /// - `amount` ≥ `MIN_AMOUNT`.
-    /// - `expires_at` must be in the future.
-    /// - `memo` (if non-empty) must be ≤ `MAX_DESCRIPTION_LEN` characters.
-    pub fn create_pull_payment_proposal(
-        env: Env,
-        proposer: Address,
-        params: PullPaymentParams,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        if params.amount < MIN_AMOUNT {
-            return Err(ContractError::InvalidAmount);
-        }
-        if params.claimant == env.current_contract_address() {
-            return Err(ContractError::InvalidRecipient);
-        }
-        validate_token(&env, &params.token)?;
-
-        let now = env.ledger().timestamp();
-        if params.expires_at <= now {
-            return Err(ContractError::InvalidDeadline);
-        }
-        if params.expires_at - now > MAX_PROPOSAL_DURATION {
-            return Err(ContractError::InvalidDuration);
-        }
-        if !params.memo.is_empty() && params.memo.len() > MAX_DESCRIPTION_LEN {
-            return Err(ContractError::DescriptionTooLong);
-        }
-
-        create_governance_proposal(
-            &env,
-            proposer,
-            ProposalKind::CreatePullPayment(params),
-            description,
-            deadline,
-        )
-    }
-
-    /// Creates a governance proposal to cancel an open pull-payment request.
-    ///
-    /// Only requests that are currently `Open` can be cancelled. Expired or
-    /// already-claimed requests are rejected at execution time.
-    pub fn create_cancel_pull_payment_proposal(
-        env: Env,
-        proposer: Address,
-        request_id: u64,
-        description: String,
-        deadline: u64,
-    ) -> Result<u64, ContractError> {
-        proposer.require_auth();
-        require_role(&env, &proposer, Role::Proposer)?;
-        require_not_frozen(&env)?;
-
-        create_governance_proposal(
-            &env,
-            proposer,
-            ProposalKind::CancelPullPayment(request_id),
-            description,
-            deadline,
-        )
-    }
-
-    /// Allows the designated claimant of an open pull-payment request to pull
-    /// the pre-approved amount from the treasury.
-    ///
-    /// This is a **non-governance entrypoint**: the claimant does not need to
-    /// be an owner. They only need to be the address named in the request and
-    /// to authorise this call via `require_auth()`.
-    ///
-    /// # Guards
-    /// - The request must exist.
-    /// - The request must be `Open` (not `Claimed`, `Cancelled`, or `Expired`).
-    /// - The caller must be the designated `claimant`.
-    /// - The treasury must hold at least `amount` of the token.
-    /// - The contract must not be frozen.
-    ///
-    /// On success the request transitions to `Claimed` (terminal) and a
-    /// `PullPaymentClaimedEvent` is emitted.
-    pub fn claim_pull_payment(
-        env: Env,
-        claimant: Address,
-        request_id: u64,
-    ) -> Result<(), ContractError> {
-        claimant.require_auth();
-        require_not_frozen(&env)?;
-
-        let mut req = read_pull_payment(&env, request_id)
-            .ok_or(ContractError::PullPaymentNotFound)?;
-
-        if claimant != req.claimant {
-            return Err(ContractError::PullPaymentWrongClaimant);
-        }
-
-        // Derive status — an Open request past expires_at is treated as Expired.
-        let status = derive_pull_payment_status(&env, &req);
-        if !matches!(status, PullPaymentStatus::Open) {
-            return Err(ContractError::PullPaymentNotOpen);
-        }
-
-        // Re-validate token in case the registry changed since the request opened.
-        validate_token(&env, &req.token)?;
-
-        if available_balance(&env, &req.token)? < req.amount {
-            return Err(ContractError::TransferFailed);
-        }
-
-        // Transfer the tokens to the claimant.
-        let treasury = env.current_contract_address();
-        if !transfer_succeeded(
-            token::Client::new(&env, &req.token)
-                .try_transfer(&treasury, &claimant, &req.amount),
-        ) {
-            return Err(ContractError::TransferFailed);
-        }
-
-        // Mark the request as claimed (terminal).
-        req.status = PullPaymentStatus::Claimed;
-        write_pull_payment(&env, &req);
-
-        env.events().publish(
-            (symbol_short!("pr_claim"),),
-            PullPaymentClaimedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                request_id,
-                claimant,
-                token: req.token.clone(),
-                amount: req.amount,
-            },
-        );
-
-        Ok(())
-    }
-
-    /// Returns the pull-payment request record for the given `request_id`, or
-    /// `None` if no request with that ID exists.
-    pub fn get_pull_payment(
-        env: Env,
-        request_id: u64,
-    ) -> Option<PullPaymentRequest> {
-        let req = read_pull_payment(&env, request_id)?;
-        // Return the derived status so callers see Expired rather than Open
-        // when the expiry has passed.
-        let mut req = req;
-        req.status = derive_pull_payment_status(&env, &req);
-        Some(req)
-    }
-
-    /// Returns the next pull-payment request ID that will be assigned.
-    pub fn get_next_pull_payment_id(env: Env) -> u64 {
-        read_next_pull_payment_id(&env)
-    }
-
-    /// One-time migration that stamps storage schema to version 4 for legacy
-    /// deployments, confirming the pull-payment request keys are in use.
-    ///
-    /// This is a no-op beyond bumping the version marker: the `PULLREQ` and
-    /// `PRNEXT` keys start empty/1 on every deployment so there is no data to
-    /// backfill. Returns `AlreadyMigrated` if the deployment is already at
-    /// schema version ≥ 4.
-    pub fn migrate_to_pull_payments(
-        env: Env,
-        approvers: Vec<Address>,
-    ) -> Result<(), ContractError> {
-        if !is_initialized(&env) {
-            return Err(ContractError::NotInitialized);
-        }
-        if read_storage_version(&env) >= 4 {
-            return Err(ContractError::AlreadyMigrated);
-        }
-
-        require_weighted_approvers(&env, &approvers)?;
-
-        // Initialise the next-ID counter if it does not exist.
-        if env
-            .storage()
-            .instance()
-            .get::<_, u64>(&pull_payment_next_id_key())
-            .is_none()
-        {
-            write_next_pull_payment_id(&env, 1);
-        }
-
-        write_storage_version(&env);
-
-        env.events().publish(
-            (Symbol::new(&env, "pullpay_migrated"),),
-            GovernanceMigratedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                owner_count: read_owners_map(&env)?.len(),
-                total_weight: read_total_weight(&env),
-            },
-        );
-        Ok(())
-    }
-
-    // ─── Payment Metadata (Invoice & Reference) ──────────────────────────────
-
-    /// Attaches reconciliation metadata to an existing proposal.
-    ///
-    /// The caller must be the original proposer of the proposal and the
-    /// proposal must not have been executed yet. Metadata can be set or
-    /// overwritten any time before execution, allowing the proposer to correct
-    /// a typo or add a missing invoice reference after creation.
-    ///
-    /// # Validation
-    /// - Each non-`None` field must be non-empty and ≤ `MAX_DESCRIPTION_LEN`.
-    /// - The proposal must exist.
-    /// - The proposal must be in `Pending` or `Ready` status (not Executed,
-    ///   Expired, or Revoked).
-    /// - The caller must be the proposal's original proposer.
-    pub fn set_payment_metadata(
-        env: Env,
-        setter: Address,
-        proposal_id: u64,
-        metadata: PaymentMetadata,
-    ) -> Result<(), ContractError> {
-        setter.require_auth();
-
-        let proposal = read_proposal(&env, proposal_id)?;
-        if proposal.proposer != setter {
-            return Err(ContractError::Unauthorized);
-        }
-
-        // Refresh derived status.
-        let status = derive_status(&env, &proposal);
-        if matches!(status, ProposalStatus::Executed) {
-            return Err(ContractError::ProposalAlreadyExecuted);
-        }
-        if !matches!(status, ProposalStatus::Pending | ProposalStatus::Ready) {
-            return Err(ContractError::ProposalNotActive);
-        }
-
-        validate_payment_metadata(&metadata)?;
-        write_payment_metadata(&env, proposal_id, &metadata);
-
-        env.events().publish(
-            (symbol_short!("pymeta"),),
-            PaymentMetadataSetEvent {
-                version: EVENT_SCHEMA_VERSION,
-                proposal_id,
-                setter,
-                metadata,
-            },
-        );
-
-        Ok(())
-    }
-
-    /// Clears all reconciliation metadata from a proposal.
-    ///
-    /// Same authorization and status constraints as `set_payment_metadata`.
-    pub fn clear_payment_metadata(
-        env: Env,
-        setter: Address,
-        proposal_id: u64,
-    ) -> Result<(), ContractError> {
-        setter.require_auth();
-
-        let proposal = read_proposal(&env, proposal_id)?;
-        if proposal.proposer != setter {
-            return Err(ContractError::Unauthorized);
-        }
-
-        let status = derive_status(&env, &proposal);
-        if matches!(status, ProposalStatus::Executed) {
-            return Err(ContractError::ProposalAlreadyExecuted);
-        }
-        if !matches!(status, ProposalStatus::Pending | ProposalStatus::Ready) {
-            return Err(ContractError::ProposalNotActive);
-        }
-
-        remove_payment_metadata(&env, proposal_id);
-        Ok(())
-    }
-
-    /// Returns the reconciliation metadata attached to a proposal, or `None`
-    /// if no metadata has been set.
-    pub fn get_payment_metadata(
-        env: Env,
-        proposal_id: u64,
-    ) -> Option<PaymentMetadata> {
-        read_payment_metadata(&env, proposal_id)
-    }
-
-    /// One-time migration that stamps storage schema to version 5 for legacy
-    /// deployments, confirming the payment metadata store is in use.
-    ///
-    /// This is a no-op beyond bumping the version marker: the `PAYMETA` store
-    /// starts empty on every deployment so there is no data to backfill.
-    /// Returns `AlreadyMigrated` if the deployment is already at schema
-    /// version ≥ 5.
-    pub fn migrate_to_payment_metadata(
-        env: Env,
-        approvers: Vec<Address>,
-    ) -> Result<(), ContractError> {
-        if !is_initialized(&env) {
-            return Err(ContractError::NotInitialized);
-        }
-        if read_storage_version(&env) >= 5 {
-            return Err(ContractError::AlreadyMigrated);
-        }
-
-        require_weighted_approvers(&env, &approvers)?;
-
-        write_storage_version(&env);
-
-        env.events().publish(
-            (Symbol::new(&env, "meta_migrated"),),
-            GovernanceMigratedEvent {
-                version: EVENT_SCHEMA_VERSION,
-                owner_count: read_owners_map(&env)?.len(),
-                total_weight: read_total_weight(&env),
-            },
-        );
-        Ok(())
-    }
-    /// Records `ready_at` the first time the threshold is crossed.
-    pub fn approve(env: Env, approver: Address, proposal_id: u64) -> Result<(), ContractError> {
-        approver.require_auth();
-        let raw_weight = {
-            require_role(&env, &approver, Role::Approver)?;
-            require_owner_and_weight(&env, &approver)?
-        };
         let mut proposal = read_proposal(&env, proposal_id)?;
 
         // Refresh derived status so an already-expired proposal is caught here.
@@ -8243,6 +7576,222 @@ impl AccordContract {
         );
 
         Ok(())
+    }
+
+    /// Amends metadata and transfer recipients before quorum. Existing votes are
+    /// invalidated because the approved payload is replaced.
+    pub fn amend_proposal(
+        env: Env,
+        proposer: Address,
+        proposal_id: u64,
+        transfers: Vec<Transfer>,
+        description: String,
+        deadline: u64,
+        category: ProposalCategory,
+    ) -> Result<u32, ContractError> {
+        validate_transfer_proposal(&env, &proposer, &transfers, &description, deadline)?;
+        let mut proposal = read_proposal(&env, proposal_id)?;
+        if proposal.proposer != proposer {
+            return Err(ContractError::Unauthorized);
+        }
+        proposal.status = derive_status(&env, &proposal);
+        if matches!(proposal.status, ProposalStatus::Expired) {
+            return Err(ContractError::ProposalExpired);
+        }
+        if proposal.approvals >= proposal.quorum_weight {
+            return Err(ContractError::ProposalAlreadyReady);
+        }
+        if !matches!(proposal.status, ProposalStatus::Pending) {
+            return Err(ContractError::ProposalNotActive);
+        }
+        let new_kind = match &proposal.kind {
+            ProposalKind::Transfer(_) => ProposalKind::Transfer(transfers.clone()),
+            _ => return Err(ContractError::AmendmentUnsupported),
+        };
+        if proposal.description == description
+            && proposal.deadline == deadline
+            && proposal.category == category
+            && proposal.kind == new_kind
+        {
+            return Err(ContractError::AmendmentNoChanges);
+        }
+        let mut amendments = read_amendments(&env, proposal_id);
+        if amendments.len() >= MAX_PROPOSAL_AMENDMENTS {
+            return Err(ContractError::TooManyAmendments);
+        }
+        let amendment_id = amendments.len().saturating_add(1);
+        let previous_description = proposal.description.clone();
+        let previous_deadline = proposal.deadline;
+        let previous_kind = proposal.kind.clone();
+        let previous_category = proposal.category.clone();
+        proposal.description = description.clone();
+        proposal.deadline = deadline;
+        proposal.category = category.clone();
+        proposal.kind = new_kind.clone();
+        proposal.approvals = 0;
+        proposal.approval_weight = 0;
+        proposal.ready_at = 0;
+        proposal.status = ProposalStatus::Pending;
+        let owners = read_owners_map(&env)?;
+        for owner in owners.keys().iter() {
+            write_approval_weight(&env, proposal_id, &owner, 0);
+            write_abstention_weight(&env, proposal_id, &owner, 0);
+            write_soft_approval_weight(&env, proposal_id, &owner, 0);
+        }
+        write_proposal(&env, &proposal);
+        let timestamp = env.ledger().timestamp();
+        amendments.push_back(ProposalAmendment {
+            amendment_id,
+            version: amendment_id,
+            proposer: proposer.clone(),
+            amended_by: proposer.clone(),
+            timestamp,
+            description: description.clone(),
+            deadline,
+            kind: new_kind.clone(),
+            category: category.clone(),
+            previous_description,
+            previous_deadline,
+            previous_kind,
+            previous_category,
+        });
+        write_amendments(&env, proposal_id, &amendments);
+        env.events().publish(
+            (Symbol::new(&env, "prop_amend"),),
+            ProposalAmendedEvent {
+                id: proposal_id,
+                amendment_id,
+                amendment_version: amendment_id,
+                proposer: proposer.clone(),
+                amended_by: proposer,
+                timestamp,
+                description,
+                deadline,
+                kind: new_kind,
+                category,
+                version: EVENT_SCHEMA_VERSION,
+            },
+        );
+        Ok(amendment_id)
+    }
+
+    /// Amends description, deadline, and category while preserving proposal kind.
+    pub fn amend_proposal_metadata(
+        env: Env,
+        proposer: Address,
+        proposal_id: u64,
+        description: String,
+        deadline: u64,
+        category: ProposalCategory,
+    ) -> Result<u32, ContractError> {
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let mut proposal = read_proposal(&env, proposal_id)?;
+        if proposal.proposer != proposer {
+            return Err(ContractError::Unauthorized);
+        }
+        proposal.status = derive_status(&env, &proposal);
+        if matches!(proposal.status, ProposalStatus::Expired) {
+            return Err(ContractError::ProposalExpired);
+        }
+        if proposal.approvals >= proposal.quorum_weight {
+            return Err(ContractError::ProposalAlreadyReady);
+        }
+        if !matches!(proposal.status, ProposalStatus::Pending) {
+            return Err(ContractError::ProposalNotActive);
+        }
+        require_kind_not_frozen(&env, proposal_kind_tag(&proposal.kind))?;
+        validate_description(&description)?;
+        let now = env.ledger().timestamp();
+        if deadline <= now {
+            return Err(ContractError::InvalidDeadline);
+        }
+        if deadline - now > MAX_PROPOSAL_DURATION {
+            return Err(ContractError::InvalidDuration);
+        }
+        if proposal.description == description
+            && proposal.deadline == deadline
+            && proposal.category == category
+        {
+            return Err(ContractError::AmendmentNoChanges);
+        }
+        let mut amendments = read_amendments(&env, proposal_id);
+        if amendments.len() >= MAX_PROPOSAL_AMENDMENTS {
+            return Err(ContractError::TooManyAmendments);
+        }
+        let amendment_id = amendments.len().saturating_add(1);
+        let previous_description = proposal.description.clone();
+        let previous_deadline = proposal.deadline;
+        let previous_kind = proposal.kind.clone();
+        let previous_category = proposal.category.clone();
+        proposal.description = description.clone();
+        proposal.deadline = deadline;
+        proposal.category = category.clone();
+        proposal.approvals = 0;
+        proposal.approval_weight = 0;
+        proposal.ready_at = 0;
+        proposal.status = ProposalStatus::Pending;
+        let owners = read_owners_map(&env)?;
+        for owner in owners.keys().iter() {
+            write_approval_weight(&env, proposal_id, &owner, 0);
+            write_abstention_weight(&env, proposal_id, &owner, 0);
+            write_soft_approval_weight(&env, proposal_id, &owner, 0);
+        }
+        write_proposal(&env, &proposal);
+        let timestamp = env.ledger().timestamp();
+        amendments.push_back(ProposalAmendment {
+            amendment_id,
+            version: amendment_id,
+            proposer: proposer.clone(),
+            amended_by: proposer.clone(),
+            timestamp,
+            description: description.clone(),
+            deadline,
+            kind: proposal.kind.clone(),
+            category: category.clone(),
+            previous_description,
+            previous_deadline,
+            previous_kind,
+            previous_category,
+        });
+        write_amendments(&env, proposal_id, &amendments);
+        env.events().publish(
+            (Symbol::new(&env, "prop_amend"),),
+            ProposalAmendedEvent {
+                id: proposal_id,
+                amendment_id,
+                amendment_version: amendment_id,
+                proposer: proposer.clone(),
+                amended_by: proposer,
+                timestamp,
+                description,
+                deadline,
+                kind: proposal.kind,
+                category,
+                version: EVENT_SCHEMA_VERSION,
+            },
+        );
+        Ok(amendment_id)
+    }
+
+    /// Amends recipients and amounts for a transfer proposal.
+    pub fn amend_proposal_recipients(
+        env: Env,
+        proposer: Address,
+        proposal_id: u64,
+        transfers: Vec<Transfer>,
+    ) -> Result<u32, ContractError> {
+        let proposal = read_proposal(&env, proposal_id)?;
+        Self::amend_proposal(
+            env,
+            proposer,
+            proposal_id,
+            transfers,
+            proposal.description,
+            proposal.deadline,
+            proposal.category,
+        )
     }
 
     /// Cancels a proposal that is still pending. A proposal that reached quorum,
@@ -8931,13 +8480,20 @@ impl AccordContract {
             ProposalKind::ModifyRecurringPayment(params) => {
                 let mut schedule = read_recurring_payment(&env, params.schedule_id)?;
                 let status = derive_recurring_status(&env, &schedule);
-                if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+                let has_cap_change =
+                    params.new_total_cap.is_some() || params.top_up_amount.is_some();
+                if status == RecurringStatus::Cancelled
+                    || (status == RecurringStatus::Completed && !has_cap_change)
+                {
                     return Err(ContractError::ScheduleTerminal);
                 }
 
                 let previous_amount = schedule.amount;
                 let previous_interval = schedule.interval_secs;
                 let previous_end_time = schedule.end_time;
+                let previous_total_cap = schedule.total_cap;
+                let previous_stream_rate = schedule.amount;
+                let mut accrued_before_change = 0_i128;
 
                 if let Some(amt) = params.new_amount {
                     if amt < MIN_AMOUNT {
@@ -8957,6 +8513,38 @@ impl AccordContract {
                     }
                     schedule.end_time = end_t;
                 }
+                let top_up_amount = params.top_up_amount.unwrap_or(0);
+                let new_cap = apply_recurring_cap_changes(
+                    &schedule,
+                    &params.new_total_cap,
+                    &params.top_up_amount,
+                )?;
+                schedule.total_cap = new_cap;
+                let remaining_after = recurring_remaining(&schedule);
+                if let Some(new_rate) = params.new_stream_rate {
+                    if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+                        return Err(ContractError::StreamScheduleRequired);
+                    }
+                    if new_rate < MIN_AMOUNT {
+                        return Err(ContractError::InvalidStreamRate);
+                    }
+                    if new_rate == schedule.amount {
+                        return Err(ContractError::StreamRateUnchanged);
+                    }
+                    let now = env.ledger().timestamp();
+                    accrued_before_change =
+                        continuous_stream_accrued(&env, &schedule, now)?;
+                    schedule.amount = new_rate;
+                    write_stream_anchor(
+                        &env,
+                        schedule.id,
+                        &StreamRateAnchor {
+                            changed_at: now,
+                            accrued_before_change,
+                            rate_after_change: new_rate,
+                        },
+                    );
+                }
 
                 write_recurring_payment(&env, &schedule);
 
@@ -8971,6 +8559,13 @@ impl AccordContract {
                         new_interval: schedule.interval_secs,
                         previous_end_time,
                         new_end_time: schedule.end_time,
+                        previous_total_cap,
+                        new_total_cap: schedule.total_cap,
+                        top_up_amount,
+                        remaining_after,
+                        previous_stream_rate,
+                        new_stream_rate: schedule.amount,
+                        accrued_before_change,
                     },
                 );
             }
@@ -10035,7 +9630,7 @@ impl AccordContract {
 
         let schedule = read_recurring_payment(&env, schedule_id)?;
         let status = derive_recurring_status(&env, &schedule);
-        if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+        if status == RecurringStatus::Cancelled {
             return Err(ContractError::ScheduleTerminal);
         }
         if status == RecurringStatus::Paused {
@@ -10153,6 +9748,330 @@ impl AccordContract {
         Ok(id)
     }
 
+    /// Creates governance to top up a recurring schedule's remaining cap.
+    pub fn create_recurring_top_up_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        if top_up_amount < MIN_AMOUNT {
+            return Err(ContractError::InvalidRecurringTopUp);
+        }
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        let status = derive_recurring_status(&env, &schedule);
+        if status == RecurringStatus::Cancelled {
+            return Err(ContractError::ScheduleTerminal);
+        }
+        apply_recurring_cap_changes(&schedule, &None, &Some(top_up_amount))?;
+        validate_description(&description)?;
+        validate_deadline(&env, deadline)?;
+        let threshold = read_threshold(&env)?;
+        let id = read_next_id(&env);
+        let p_kind = ProposalKind::ModifyRecurringPayment(ModifyRecurringParams {
+            schedule_id,
+            new_amount: None,
+            new_interval_secs: None,
+            new_end_time: None,
+            new_total_cap: None,
+            top_up_amount: Some(top_up_amount),
+            new_stream_rate: None,
+        });
+        let proposal = Proposal {
+            id,
+            proposer: proposer.clone(),
+            description,
+            deadline,
+            approvals: 0,
+            approval_weight: 0,
+            status: ProposalStatus::Pending,
+            kind: p_kind,
+            ready_at: 0,
+            quorum_weight: threshold,
+            category: ProposalCategory::Ops,
+            attachment_hash: None,
+        };
+        write_proposal(&env, &proposal);
+        register_active_proposal(&env, id)?;
+        let next_id = id.checked_add(1).ok_or(ContractError::ArithmeticError)?;
+        write_next_id(&env, next_id);
+        let total_weight = read_total_weight(&env);
+        env.events().publish(
+            (symbol_short!("created"),),
+            ProposalCreatedEvent {
+                version: EVENT_SCHEMA_VERSION,
+                id,
+                proposer,
+                threshold,
+                category: ProposalCategory::Ops,
+                transfers: Vec::new(&env),
+                quorum_weight: threshold,
+                total_weight_at_creation: total_weight,
+                attachment_hash: None,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Creates governance to increase a recurring schedule's total cap.
+    pub fn create_recurring_cap_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_total_cap: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        let status = derive_recurring_status(&env, &schedule);
+        if status == RecurringStatus::Cancelled {
+            return Err(ContractError::ScheduleTerminal);
+        }
+        apply_recurring_cap_changes(&schedule, &Some(new_total_cap), &None)?;
+        validate_description(&description)?;
+        validate_deadline(&env, deadline)?;
+        let threshold = read_threshold(&env)?;
+        let id = read_next_id(&env);
+        let p_kind = ProposalKind::ModifyRecurringPayment(ModifyRecurringParams {
+            schedule_id,
+            new_amount: None,
+            new_interval_secs: None,
+            new_end_time: None,
+            new_total_cap: Some(new_total_cap),
+            top_up_amount: None,
+            new_stream_rate: None,
+        });
+        let proposal = Proposal {
+            id,
+            proposer: proposer.clone(),
+            description,
+            deadline,
+            approvals: 0,
+            approval_weight: 0,
+            status: ProposalStatus::Pending,
+            kind: p_kind,
+            ready_at: 0,
+            quorum_weight: threshold,
+            category: ProposalCategory::Ops,
+            attachment_hash: None,
+        };
+        write_proposal(&env, &proposal);
+        register_active_proposal(&env, id)?;
+        let next_id = id.checked_add(1).ok_or(ContractError::ArithmeticError)?;
+        write_next_id(&env, next_id);
+        let total_weight = read_total_weight(&env);
+        env.events().publish(
+            (symbol_short!("created"),),
+            ProposalCreatedEvent {
+                version: EVENT_SCHEMA_VERSION,
+                id,
+                proposer,
+                threshold,
+                category: ProposalCategory::Ops,
+                transfers: Vec::new(&env),
+                quorum_weight: threshold,
+                total_weight_at_creation: total_weight,
+                attachment_hash: None,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn create_top_up_recurring_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_recurring_top_up_proposal(
+            env,
+            proposer,
+            schedule_id,
+            top_up_amount,
+            description,
+            deadline,
+        )
+    }
+
+    pub fn create_change_recurring_cap(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_total_cap: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_recurring_cap_proposal(
+            env,
+            proposer,
+            schedule_id,
+            new_total_cap,
+            description,
+            deadline,
+        )
+    }
+
+    /// Creates governance to top up a continuous stream.
+    pub fn create_stream_top_up(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+            return Err(ContractError::StreamScheduleRequired);
+        }
+        Self::create_recurring_top_up_proposal(
+            env,
+            proposer,
+            schedule_id,
+            top_up_amount,
+            description,
+            deadline,
+        )
+    }
+
+    /// Creates governance to change a continuous stream's per-second rate.
+    pub fn create_stream_rate_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_stream_rate: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        if new_stream_rate < MIN_AMOUNT {
+            return Err(ContractError::InvalidStreamRate);
+        }
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+            return Err(ContractError::StreamScheduleRequired);
+        }
+        let status = derive_recurring_status(&env, &schedule);
+        if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+            return Err(ContractError::ScheduleTerminal);
+        }
+        if new_stream_rate == schedule.amount {
+            return Err(ContractError::StreamRateUnchanged);
+        }
+        validate_description(&description)?;
+        validate_deadline(&env, deadline)?;
+        let threshold = read_threshold(&env)?;
+        let id = read_next_id(&env);
+        let p_kind = ProposalKind::ModifyRecurringPayment(ModifyRecurringParams {
+            schedule_id,
+            new_amount: None,
+            new_interval_secs: None,
+            new_end_time: None,
+            new_total_cap: None,
+            top_up_amount: None,
+            new_stream_rate: Some(new_stream_rate),
+        });
+        let proposal = Proposal {
+            id,
+            proposer: proposer.clone(),
+            description,
+            deadline,
+            approvals: 0,
+            approval_weight: 0,
+            status: ProposalStatus::Pending,
+            kind: p_kind,
+            ready_at: 0,
+            quorum_weight: threshold,
+            category: ProposalCategory::Ops,
+            attachment_hash: None,
+        };
+        write_proposal(&env, &proposal);
+        register_active_proposal(&env, id)?;
+        let next_id = id.checked_add(1).ok_or(ContractError::ArithmeticError)?;
+        write_next_id(&env, next_id);
+        env.events().publish(
+            (symbol_short!("created"),),
+            ProposalCreatedEvent {
+                version: EVENT_SCHEMA_VERSION,
+                id,
+                proposer,
+                threshold,
+                category: ProposalCategory::Ops,
+                transfers: Vec::new(&env),
+                quorum_weight: threshold,
+                total_weight_at_creation: read_total_weight(&env),
+                attachment_hash: None,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn create_stream_top_up_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_stream_top_up(
+            env,
+            proposer,
+            schedule_id,
+            top_up_amount,
+            description,
+            deadline,
+        )
+    }
+
+    pub fn create_stream_rate_change(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_stream_rate: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_stream_rate_proposal(
+            env,
+            proposer,
+            schedule_id,
+            new_stream_rate,
+            description,
+            deadline,
+        )
+    }
+
+    pub fn create_recurring_cap_change(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_total_cap: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_recurring_cap_proposal(
+            env,
+            proposer,
+            schedule_id,
+            new_total_cap,
+            description,
+            deadline,
+        )
+    }
+
     pub fn create_modify_recurring_proposal(
         env: Env,
         proposer: Address,
@@ -10200,6 +10119,9 @@ impl AccordContract {
             new_amount,
             new_interval_secs,
             new_end_time,
+            new_total_cap: None,
+            top_up_amount: None,
+            new_stream_rate: None,
         });
 
         let proposal = Proposal {
@@ -10420,6 +10342,40 @@ impl AccordContract {
         let mut schedule = read_recurring_payment(&env, schedule_id)?;
         schedule.status = derive_recurring_status(&env, &schedule);
         Ok(schedule)
+    }
+
+    /// Returns the remaining capped balance, or `i128::MAX` for an uncapped schedule.
+    pub fn get_recurring_remaining_balance(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        Ok(recurring_remaining(&schedule))
+    }
+
+    pub fn get_recurring_remaining(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        Self::get_recurring_remaining_balance(env, schedule_id)
+    }
+
+    pub fn get_stream_accrued(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        continuous_stream_accrued(&env, &schedule, env.ledger().timestamp())
+    }
+
+    pub fn get_stream_claimable(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        let accrued =
+            continuous_stream_accrued(&env, &schedule, env.ledger().timestamp())?;
+        Ok(accrued.saturating_sub(schedule.total_disbursed).max(0))
     }
 
     /// Returns the ledger timestamp of the next eligible disbursement for a schedule.
@@ -10916,6 +10872,29 @@ impl AccordContract {
         Ok(proposal)
     }
 
+    pub fn get_proposal_amendments(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<Vec<ProposalAmendment>, ContractError> {
+        read_proposal(&env, proposal_id)?;
+        Ok(read_amendments(&env, proposal_id))
+    }
+
+    pub fn get_proposal_history(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<Vec<ProposalAmendment>, ContractError> {
+        Self::get_proposal_amendments(env, proposal_id)
+    }
+
+    pub fn get_proposal_amendment_count(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<u32, ContractError> {
+        read_proposal(&env, proposal_id)?;
+        Ok(read_amendments(&env, proposal_id).len())
+    }
+
     /// Returns a page of proposals. `offset` is a 0-based index; `limit` is capped at 20.
     pub fn get_proposals_paged(env: Env, offset: u64, mut limit: u32) -> Vec<Proposal> {
         if limit > 20 {
@@ -11076,10 +11055,10 @@ impl AccordContract {
             return Err(ContractError::AlreadyMigrated);
         }
         require_weighted_approvers(&env, &approvers)?;
-        write_storage_version(&env);
+        write_storage_version_value(&env, 2);
         env.events().publish(
             (symbol_short!("v2_migr"),),
-            STORAGE_SCHEMA_VERSION,
+            2_u32,
         );
         Ok(())
     }
@@ -11847,6 +11826,213 @@ impl AccordContract {
     /// # Arguments
     /// * `approvers` - Distinct owner addresses co-signing the upgrade with combined weight at least threshold.
     /// * `new_wasm_hash` - The SHA-256 hash of the new contract WASM to deploy.
+    /// Adds a comment to an active proposal.
+    /// Only multisig owners may add comments.
+    ///
+    /// Precedence matches existing governance mutators:
+    /// 1. Caller authentication (`require_auth`)
+    /// 2. Owner authorization (`require_owner`)
+    /// 3. Contract frozen check (`require_not_frozen`)
+    /// 4. Proposal existence and active status (`Pending` or `Ready`)
+    /// 5. Input and cap validation
+    pub fn add_comment(
+        env: Env,
+        author: Address,
+        proposal_id: u64,
+        text: String,
+        reference_hash: Option<BytesN<32>>,
+    ) -> Result<u32, ContractError> {
+        author.require_auth();
+        require_owner(&env, &author)?;
+        require_not_frozen(&env)?;
+
+        let proposal = read_proposal(&env, proposal_id)?;
+        let status = derive_status(&env, &proposal);
+        if status != ProposalStatus::Pending && status != ProposalStatus::Ready {
+            return Err(ContractError::ProposalNotActive);
+        }
+
+        if text.is_empty() {
+            return Err(ContractError::EmptyComment);
+        }
+        if text.len() > MAX_COMMENT_LEN {
+            return Err(ContractError::CommentTooLong);
+        }
+
+        let mut comments = read_comments(&env, proposal_id);
+        if comments.len() >= MAX_COMMENTS_PER_PROPOSAL {
+            return Err(ContractError::TooManyComments);
+        }
+
+        let comment_id = comments.len().checked_add(1).ok_or(ContractError::ArithmeticError)?;
+        let now = env.ledger().timestamp();
+        let comment = ProposalComment {
+            id: comment_id,
+            author: author.clone(),
+            text: text.clone(),
+            timestamp: now,
+            reference_hash: reference_hash.clone(),
+        };
+        comments.push_back(comment);
+        write_comments(&env, proposal_id, &comments);
+
+        env.events().publish(
+            (symbol_short!("comment"),),
+            ProposalCommentAddedEvent {
+                proposal_id,
+                comment_id,
+                author,
+                text,
+                reference_hash,
+                timestamp: now,
+                version: EVENT_SCHEMA_VERSION,
+            },
+        );
+
+        Ok(comment_id)
+    }
+
+    /// Returns all comments for a proposal.
+    pub fn get_comments(env: Env, proposal_id: u64) -> Vec<ProposalComment> {
+        read_comments(&env, proposal_id)
+    }
+
+    /// Returns a paginated slice of comments for a proposal.
+    pub fn get_comments_paged(
+        env: Env,
+        proposal_id: u64,
+        offset: u32,
+        mut limit: u32,
+    ) -> Vec<ProposalComment> {
+        let all = read_comments(&env, proposal_id);
+        let total = all.len();
+        if offset >= total || limit == 0 {
+            return Vec::new(&env);
+        }
+        if limit > MAX_COMMENTS_PER_PROPOSAL {
+            limit = MAX_COMMENTS_PER_PROPOSAL;
+        }
+        let end = offset.saturating_add(limit).min(total);
+        let mut paged = Vec::new(&env);
+        for i in offset..end {
+            paged.push_back(all.get(i).unwrap());
+        }
+        paged
+    }
+
+    /// Returns the number of comments posted to a proposal.
+    pub fn get_comment_count(env: Env, proposal_id: u64) -> u32 {
+        read_comments(&env, proposal_id).len()
+    }
+
+    /// Links an off-chain discussion thread (URI and optional hash) to an active proposal.
+    /// Callable only by the proposal's proposer or an owner.
+    ///
+    /// Precedence matches existing governance mutators:
+    /// 1. Caller authentication (`require_auth`)
+    /// 2. Authorization (owner or proposal's proposer)
+    /// 3. Contract frozen check (`require_not_frozen`)
+    /// 4. Proposal existence and active status (`Pending` or `Ready`)
+    /// 5. Input validation
+    pub fn set_discussion_reference(
+        env: Env,
+        setter: Address,
+        proposal_id: u64,
+        uri: String,
+        hash: Option<BytesN<32>>,
+    ) -> Result<(), ContractError> {
+        setter.require_auth();
+        let owners = read_owners_map(&env)?;
+        if !owners.contains_key(setter.clone()) {
+            let proposal = read_proposal(&env, proposal_id)?;
+            if proposal.proposer != setter {
+                return Err(ContractError::Unauthorized);
+            }
+        }
+        require_not_frozen(&env)?;
+
+        let proposal = read_proposal(&env, proposal_id)?;
+        let status = derive_status(&env, &proposal);
+        if status != ProposalStatus::Pending && status != ProposalStatus::Ready {
+            return Err(ContractError::ProposalNotActive);
+        }
+
+        if uri.is_empty() {
+            return Err(ContractError::InvalidDiscussionReference);
+        }
+        if uri.len() > MAX_DISCUSSION_URI_LEN {
+            return Err(ContractError::DiscussionReferenceTooLong);
+        }
+
+        let now = env.ledger().timestamp();
+        let reference = DiscussionReference {
+            uri: uri.clone(),
+            hash: hash.clone(),
+            set_by: setter.clone(),
+            updated_at: now,
+        };
+        write_discussion_reference(&env, proposal_id, &reference);
+
+        env.events().publish(
+            (symbol_short!("discref"),),
+            ProposalDiscussionReferenceSetEvent {
+                proposal_id,
+                setter,
+                uri,
+                hash,
+                version: EVENT_SCHEMA_VERSION,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Returns the discussion reference linked to a proposal, if any.
+    pub fn get_discussion_reference(env: Env, proposal_id: u64) -> Option<DiscussionReference> {
+        read_discussion_reference(&env, proposal_id)
+    }
+
+    /// Clears the discussion reference linked to a proposal.
+    /// Callable only by the proposal's proposer or an owner on active proposals.
+    pub fn clear_discussion_reference(
+        env: Env,
+        clearer: Address,
+        proposal_id: u64,
+    ) -> Result<(), ContractError> {
+        clearer.require_auth();
+        let owners = read_owners_map(&env)?;
+        if !owners.contains_key(clearer.clone()) {
+            let proposal = read_proposal(&env, proposal_id)?;
+            if proposal.proposer != clearer {
+                return Err(ContractError::Unauthorized);
+            }
+        }
+        require_not_frozen(&env)?;
+
+        let proposal = read_proposal(&env, proposal_id)?;
+        let status = derive_status(&env, &proposal);
+        if status != ProposalStatus::Pending && status != ProposalStatus::Ready {
+            return Err(ContractError::ProposalNotActive);
+        }
+
+        if read_discussion_reference(&env, proposal_id).is_none() {
+            return Err(ContractError::InvalidDiscussionReference);
+        }
+
+        clear_discussion_reference_internal(&env, proposal_id);
+
+        env.events().publish(
+            (symbol_short!("disc_clr"),),
+            ProposalDiscussionReferenceClearedEvent {
+                proposal_id,
+                clearer,
+                version: EVENT_SCHEMA_VERSION,
+            },
+        );
+
+        Ok(())
+    }
+
     pub fn upgrade(
         env: Env,
         approvers: Vec<Address>,
@@ -13160,13 +13346,18 @@ fn execute_proposal_kind(
         ProposalKind::ModifyRecurringPayment(params) => {
             let mut schedule = read_recurring_payment(&env, params.schedule_id)?;
             let status = derive_recurring_status(&env, &schedule);
-            if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+            let has_cap_change =
+                params.new_total_cap.is_some() || params.top_up_amount.is_some();
+            if status == RecurringStatus::Cancelled
+                || (status == RecurringStatus::Completed && !has_cap_change)
+            {
                 return Err(ContractError::ScheduleTerminal);
             }
 
             let previous_amount = schedule.amount;
             let previous_interval = schedule.interval_secs;
             let previous_end_time = schedule.end_time;
+            let previous_total_cap = schedule.total_cap;
 
             if let Some(amt) = params.new_amount {
                 if amt < MIN_AMOUNT {
@@ -13186,6 +13377,40 @@ fn execute_proposal_kind(
                 }
                 schedule.end_time = end_t;
             }
+            let top_up_amount = params.top_up_amount.unwrap_or(0);
+            let new_cap = apply_recurring_cap_changes(
+                &schedule,
+                &params.new_total_cap,
+                &params.top_up_amount,
+            )?;
+            schedule.total_cap = new_cap;
+            let remaining_after = recurring_remaining(&schedule);
+            let previous_stream_rate = schedule.amount;
+            let mut accrued_before_change = 0_i128;
+            if let Some(new_rate) = params.new_stream_rate {
+                if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+                    return Err(ContractError::StreamScheduleRequired);
+                }
+                if new_rate < MIN_AMOUNT {
+                    return Err(ContractError::InvalidStreamRate);
+                }
+                if new_rate == schedule.amount {
+                    return Err(ContractError::StreamRateUnchanged);
+                }
+                let now = env.ledger().timestamp();
+                accrued_before_change =
+                    continuous_stream_accrued(&env, &schedule, now)?;
+                schedule.amount = new_rate;
+                write_stream_anchor(
+                    &env,
+                    schedule.id,
+                    &StreamRateAnchor {
+                        changed_at: now,
+                        accrued_before_change,
+                        rate_after_change: new_rate,
+                    },
+                );
+            }
 
             write_recurring_payment(&env, &schedule);
 
@@ -13200,6 +13425,13 @@ fn execute_proposal_kind(
                     new_interval: schedule.interval_secs,
                     previous_end_time,
                     new_end_time: schedule.end_time,
+                    previous_total_cap,
+                    new_total_cap: schedule.total_cap,
+                    top_up_amount,
+                    remaining_after,
+                    previous_stream_rate,
+                    new_stream_rate: schedule.amount,
+                    accrued_before_change,
                 },
             );
         }
