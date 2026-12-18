@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { addPosting, createJournal, formatAmount, parseAmount, reversePosting } from "./accounting-journal.mjs";
+
+// Synthetic fixture, no live treasury access needed.
+function sampleJournal() {
+  const journal = createJournal();
+  addPosting(journal, {
+    id: "p-1",
+    treasury: "GSYNTHTREASURY1",
+    asset: "USDC",
+    date: "2026-10-15",
+    memo: "October payroll",
+    lines: [
+      { account: "expenses:payroll", category: "payroll", amount: "125.5" },
+      { account: "treasury:main", category: "treasury", amount: "-125.5" },
+    ],
+  });
+  return journal;
+}
+
+test("amounts are exact decimals", () => {
+  assert.equal(parseAmount("0.1") + parseAmount("0.2"), parseAmount("0.3"));
+  assert.equal(formatAmount(parseAmount("-125.5")), "-125.5000000");
+  assert.throws(() => parseAmount("1.00000001"), /invalid amount/);
+  assert.throws(() => parseAmount("abc"), /invalid amount/);
+});
+
+test("a reversal links to the original and keeps treasury and asset", () => {
+  const journal = sampleJournal();
+  const before = JSON.stringify(journal.postings[0]);
+  const reversal = reversePosting(journal, "p-1", { reason: "wrong payee" });
+
+  assert.equal(reversal.reverses, "p-1");
+  assert.equal(reversal.reason, "wrong payee");
+  assert.equal(reversal.treasury, "GSYNTHTREASURY1");
+  assert.equal(reversal.asset, "USDC");
+  assert.deepEqual(
+    reversal.lines.map((line) => line.amount),
+    ["-125.5000000", "125.5000000"],
+  );
+  assert.equal(JSON.stringify(journal.postings[0]), before);
+});
+
+test("a second reversal is rejected", () => {
+  const journal = sampleJournal();
+  reversePosting(journal, "p-1", { reason: "wrong payee" });
+  assert.throws(() => reversePosting(journal, "p-1", { reason: "again", reversalId: "p-1-rev2" }), /already reversed/);
+  assert.throws(() => reversePosting(journal, "p-1-rev", { reason: "undo the undo" }), /itself a reversal/);
+  assert.equal(journal.postings.length, 2);
+});
+
+test("a reversal needs a reason and a known posting", () => {
+  const journal = sampleJournal();
+  assert.throws(() => reversePosting(journal, "p-1", {}), /reason is required/);
+  assert.throws(() => reversePosting(journal, "missing", { reason: "x" }), /unknown posting/);
+});
