@@ -1,0 +1,38 @@
+import React from "react";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, test, vi } from "vitest";
+import { RestrictedFunds } from "./RestrictedFunds";
+import { downloadCsv } from "../lib/analytics";
+
+vi.mock("../lib/analytics", () => ({ downloadCsv: vi.fn() }));
+
+test("reviews documentation, exports a single fund and previews both sides", () => {
+  render(<RestrictedFunds />);
+  expect(screen.getByText(/Missing evidence/).textContent).toContain(
+    "Attendance sheet",
+  );
+  fireEvent.change(screen.getByLabelText(/Required evidence/), {
+    target: { value: "Receipt" },
+  });
+  expect(screen.queryByText(/Missing evidence/)).toBeNull();
+  fireEvent.click(screen.getByText("Export sponsor CSV"));
+  expect(downloadCsv).toHaveBeenCalledWith(
+    "sponsor-statement.csv",
+    expect.stringContaining(",0,1250,250,0,0,1000"),
+  );
+  fireEvent.change(screen.getByLabelText("Amount (USDC)"), {
+    target: { value: "100" },
+  });
+  fireEvent.change(screen.getByLabelText("Reason"), {
+    target: { value: "Transport" },
+  });
+  fireEvent.click(screen.getByText("Preview transfer"));
+  expect(screen.getByText("900 USDC")).toBeTruthy();
+  expect(screen.getByText("100 USDC")).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Amount (USDC)"), {
+    target: { value: "1001" },
+  });
+  fireEvent.click(screen.getByText("Preview transfer"));
+  expect(screen.getByRole("alert").textContent).toContain("Insufficient");
+  expect(screen.queryByText("900 USDC")).toBeNull();
+});
