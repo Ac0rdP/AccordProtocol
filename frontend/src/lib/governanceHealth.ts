@@ -410,11 +410,67 @@ export function recommendFeasibleThresholds(
 
 /** Signers whose absence alone drops the remaining eligible weight below threshold. */
 export function indispensableSigners(scenario: GovernanceScenario): string[] {
-  const ranked = eligibleMembers(scenario);
-  const total = ranked.reduce((sum, member) => sum + member.weight, 0);
-  return ranked
-    .filter((member) => total - member.weight < scenario.threshold)
-    .map((member) => member.address);
+  return analyzeSignerRemovals(scenario)
+    .filter((result) => !result.quorumReachable)
+    .map((result) => result.address);
+}
+
+/**
+ * Restores the scenario to its captured snapshot. Purely local: it never
+ * touches a wallet or requests a signature (#1219).
+ */
+export function resetGovernanceScenario(scenario: GovernanceScenario): GovernanceScenario {
+  return createGovernanceScenario(scenario.source);
+}
+
+export type SignerRemovalResult = {
+  address: string;
+  weight: number;
+  remainingWeight: number;
+  /** True when the remaining eligible weight is still at or above the threshold. */
+  quorumReachable: boolean;
+};
+
+/**
+ * Removes each eligible signer on its own and reports whether the rest can
+ * still reach quorum. Remaining weight equal to the threshold counts as reachable (#1221).
+ */
+export function analyzeSignerRemovals(scenario: GovernanceScenario): SignerRemovalResult[] {
+  const signers = eligibleMembers(scenario);
+  const total = signers.reduce((sum, member) => sum + member.weight, 0);
+  return signers.map((member) => {
+    const remainingWeight = total - member.weight;
+    return {
+      address: member.address,
+      weight: member.weight,
+      remainingWeight,
+      quorumReachable: remainingWeight >= scenario.threshold,
+    };
+  });
+}
+
+export type SignerCoalition = {
+  /** Fewest eligible signers whose combined weight meets the threshold. Null when unreachable. */
+  size: number | null;
+  /** One example set, heaviest first. Empty when none is needed or reachable. */
+  example: string[];
+  weight: number;
+};
+
+/**
+ * Fewest eligible signers meeting quorum. Taking the heaviest signers first is
+ * optimal for the count, so no subset search is needed (#1220).
+ */
+export function minimumSignerCoalition(scenario: GovernanceScenario): SignerCoalition {
+  if (scenario.threshold <= 0) return { size: 0, example: [], weight: 0 };
+  const example: string[] = [];
+  let weight = 0;
+  for (const member of byWeightDesc(eligibleMembers(scenario))) {
+    example.push(member.address);
+    weight += member.weight;
+    if (weight >= scenario.threshold) return { size: example.length, example, weight };
+  }
+  return { size: null, example: [], weight: 0 };
 }
 
 function rolesKey(roles: string[]): string {

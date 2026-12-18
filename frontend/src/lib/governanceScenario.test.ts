@@ -206,3 +206,88 @@ describe("governance comparison brief (#1228)", () => {
     expect(text).toContain("Threshold: 6 → 4");
   });
 });
+
+import {
+  analyzeSignerRemovals,
+  minimumSignerCoalition,
+  resetGovernanceScenario,
+} from "./governanceHealth";
+
+describe("scenario reset (#1219)", () => {
+  it("restores the snapshot roles, weights and threshold and clears absences", () => {
+    const scenario = scenarioFrom(weighted, 6);
+    const edited = applyGovernancePreset(scenario, GOVERNANCE_PRESETS.equalWeights);
+    edited.threshold = 1;
+    edited.members.pop();
+    edited.absent = ["alice"];
+    const reset = resetGovernanceScenario(edited);
+    expect(reset.members).toEqual(weighted);
+    expect(reset.threshold).toBe(6);
+    expect(reset.absent).toEqual([]);
+    reset.members[0].weight = 99;
+    expect(reset.source.members[0].weight).toBe(5);
+  });
+});
+
+describe("indispensable signers (#1221)", () => {
+  it("treats remaining weight equal to the threshold as reachable", () => {
+    const results = analyzeSignerRemovals(scenarioFrom(weighted, 5));
+    expect(results.map((r) => [r.address, r.remainingWeight, r.quorumReachable])).toEqual([
+      ["alice", 5, true],
+      ["bob", 7, true],
+      ["cara", 8, true],
+    ]);
+    expect(indispensableSigners(scenarioFrom(weighted, 6))).toEqual(["alice"]);
+  });
+
+  it("ignores viewers and absent owners", () => {
+    const scenario = scenarioFrom(
+      [...weighted, { address: "v", weight: 50, roles: ["Viewer"] }],
+      5,
+    );
+    scenario.absent = ["cara"];
+    // Without cara, removing bob leaves exactly 5 = threshold, so only alice is indispensable.
+    expect(indispensableSigners(scenario)).toEqual(["alice"]);
+  });
+});
+
+describe("minimum signer coalitions (#1220)", () => {
+  function exhaustiveMin(weights: number[], threshold: number): number | null {
+    let best: number | null = null;
+    for (let mask = 0; mask < 1 << weights.length; mask += 1) {
+      let sum = 0;
+      let count = 0;
+      weights.forEach((w, i) => {
+        if (mask & (1 << i)) {
+          sum += w;
+          count += 1;
+        }
+      });
+      if (sum >= threshold && (best === null || count < best)) best = count;
+    }
+    return best;
+  }
+
+  it("finds the fewest signers and one example set", () => {
+    const result = minimumSignerCoalition(scenarioFrom(weighted, 6));
+    expect(result).toEqual({ size: 2, example: ["alice", "bob"], weight: 8 });
+  });
+
+  it("matches exhaustive search on small weighted fixtures", () => {
+    const fixtures = [[1, 1, 1, 1], [5, 3, 2], [7, 1, 1, 1, 1], [4, 4, 3, 2, 2], [9, 2]];
+    for (const weights of fixtures) {
+      const total = weights.reduce((a, b) => a + b, 0);
+      for (let threshold = 1; threshold <= total + 1; threshold += 1) {
+        const members = weights.map((weight, i) => ({ address: `m${i}`, weight, roles: ["Owner"] }));
+        expect(minimumSignerCoalition(scenarioFrom(members, threshold)).size).toBe(
+          exhaustiveMin(weights, threshold),
+        );
+      }
+    }
+  });
+
+  it("handles unreachable and zero thresholds", () => {
+    expect(minimumSignerCoalition(scenarioFrom(weighted, 11))).toEqual({ size: null, example: [], weight: 0 });
+    expect(minimumSignerCoalition(scenarioFrom(weighted, 0)).size).toBe(0);
+  });
+});
