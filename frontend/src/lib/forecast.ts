@@ -22,6 +22,421 @@ export type ForecastSummary = {
   runway: RunwayEstimate;
 };
 
+export type ForecastDeposit = {
+  date: string;
+  token: string;
+  amount: string;
+  status: "expected" | "confirmed";
+};
+
+export type ForecastOutflowObservation = {
+  date: string;
+  token: string;
+  amount: string;
+};
+
+export type ForecastShortfall = {
+  date: string;
+  token: string;
+  amount: string;
+};
+
+export type FundingProjectionOptions = {
+  startDate: Date;
+  months: number;
+  openingBalances: Record<string, string>;
+  deposits?: ForecastDeposit[];
+  minimumReserves?: Record<string, string>;
+};
+
+export type FundingProjection = {
+  startDate: string;
+  endDate: string;
+  shortfalls: ForecastShortfall[];
+  reserveBreaches: ForecastShortfall[];
+  endingBalances: Record<string, string>;
+};
+
+export type FrozenForecast = {
+  startDate: string;
+  endDate: string;
+  projectedOutflows: ForecastOutflowObservation[];
+};
+
+export type ForecastAccuracyRow = {
+  date: string;
+  token: string;
+  expected: string;
+  actual: string | null;
+  absoluteError: string | null;
+  status: "observed" | "missing";
+};
+
+type ExactDecimal = { units: bigint; scale: number };
+
+function parseExactDecimal(value: string, label: string): ExactDecimal {
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(value);
+  if (!match) throw new RangeError(`${label} must be a non-negative decimal amount`);
+  const fraction = match[2] ?? "";
+  return {
+    units: BigInt(`${match[1]}${fraction}`),
+    scale: fraction.length,
+  };
+}
+
+function rescale(value: ExactDecimal, scale: number): bigint {
+  return value.units * 10n ** BigInt(scale - value.scale);
+}
+
+function addExact(left: ExactDecimal, right: ExactDecimal): ExactDecimal {
+  const scale = Math.max(left.scale, right.scale);
+  return { units: rescale(left, scale) + rescale(right, scale), scale };
+}
+
+function subtractExact(left: ExactDecimal, right: ExactDecimal): ExactDecimal {
+  const scale = Math.max(left.scale, right.scale);
+  return { units: rescale(left, scale) - rescale(right, scale), scale };
+}
+
+function compareExact(left: ExactDecimal, right: ExactDecimal): number {
+  const scale = Math.max(left.scale, right.scale);
+  const difference = rescale(left, scale) - rescale(right, scale);
+  return difference < 0n ? -1 : difference > 0n ? 1 : 0;
+}
+
+function formatExactDecimal(value: ExactDecimal): string {
+  const negative = value.units < 0n;
+  const digits = (negative ? -value.units : value.units).toString().padStart(value.scale + 1, "0");
+  if (value.scale === 0) return `${negative ? "-" : ""}${digits}`;
+  const whole = digits.slice(0, -value.scale);
+  const fraction = digits.slice(-value.scale).replace(/0+$/, "");
+  return `${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
+}
+
+function zeroExact(): ExactDecimal {
+  return { units: 0n, scale: 0 };
+}
+
+function dateOnly(timestamp: number): string {
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
+
+function parseDateOnly(value: string, label: string): number {
+  const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+    !Number.isFinite(timestamp) ||
+    dateOnly(timestamp) !== value
+  ) {
+    throw new RangeError(`${label} must be a valid YYYY-MM-DD date`);
+  }
+  return timestamp;
+}
+
+type ScheduledOutflow = ForecastOutflowObservation & {
+  timestamp: number;
+  scheduleId: number;
+};
+
+function projectScheduleOutflows(
+  schedules: RecurringSchedule[],
+  startTimestamp: number,
+  endTimestamp: number,
+): ScheduledOutflow[] {
+  const outflows: ScheduledOutflow[] = [];
+
+  for (const schedule of schedules) {
+    if (schedule.status !== "active") continue;
+    const intervalSeconds = schedule.interval ?? 0;
+    if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) continue;
+
+    const amount = parseExactDecimal(schedule.amount, `Schedule ${schedule.id} amount`);
+    if (amount.units <= 0n) continue;
+    const disbursed = parseExactDecimal(schedule.totalDisbursed || "0", `Schedule ${schedule.id} total disbursed`);
+    const cap = schedule.cap === undefined
+      ? null
+      : parseExactDecimal(schedule.cap, `Schedule ${schedule.id} cap`);
+    let remaining = cap === null ? null : subtractExact(cap, disbursed);
+    if (remaining !== null && remaining.units < 0n) remaining = zeroExact();
+
+    const toTimestamp = (value: number | string | undefined): number | undefined => {
+      if (value === undefined) return undefined;
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) throw new RangeError(`Schedule ${schedule.id} date is invalid`);
+      return numeric > 1e11 ? numeric : numeric * 1000;
+    };
+    const endDate = toTimestamp(schedule.endDate);
+    const cliff = toTimestamp(schedule.cliff);
+    let timestamp = schedule.nextDisbursementTs ?? startTimestamp;
+    const intervalMs = intervalSeconds * 1000;
+    if (!Number.isFinite(timestamp) || !Number.isFinite(intervalMs)) {
+      throw new RangeError(`Schedule ${schedule.id} timing is invalid`);
+    }
+
+    if (timestamp < startTimestamp) timestamp = startTimestamp;
+    while (
+      timestamp < endTimestamp &&
+      (endDate === undefined || timestamp <= endDate) &&
+      (remaining === null || remaining.units > 0n)
+    ) {
+      if (
+        (cliff === undefined || timestamp >= cliff) &&
+        (remaining === null || remaining.units > 0n)
+      ) {
+        const payout = remaining === null || compareExact(amount, remaining) <= 0
+          ? amount
+          : remaining;
+        outflows.push({
+          date: dateOnly(timestamp),
+          token: schedule.token ?? "XLM",
+          amount: formatExactDecimal(payout),
+          timestamp,
+          scheduleId: schedule.id,
+        });
+        if (remaining !== null) remaining = subtractExact(remaining, payout);
+      }
+      const previousTimestamp = timestamp;
+      timestamp += intervalMs;
+      if (timestamp <= previousTimestamp) {
+        throw new RangeError(`Schedule ${schedule.id} interval is too small to advance its date`);
+      }
+      if (!Number.isFinite(timestamp)) break;
+    }
+  }
+
+  return outflows;
+}
+
+function projectionHorizon(startDate: Date, months: number): { start: number; end: number } {
+  if (!Number.isFinite(startDate.getTime())) throw new RangeError("Forecast start date is invalid");
+  if (!Number.isInteger(months) || months < 1) throw new RangeError("Forecast horizon must be at least one month");
+  return {
+    start: startDate.getTime(),
+    end: Date.UTC(startDate.getUTCFullYear(), startDate.getUTCMonth() + months, 1),
+  };
+}
+
+function recordWorst(
+  records: Map<string, ForecastShortfall>,
+  date: string,
+  token: string,
+  amount: ExactDecimal,
+): void {
+  if (amount.units <= 0n) return;
+  const key = `${date}\u0000${token}`;
+  const existing = records.get(key);
+  if (!existing || compareExact(amount, parseExactDecimal(existing.amount, "Recorded amount")) > 0) {
+    records.set(key, { date, token, amount: formatExactDecimal(amount) });
+  }
+}
+
+function projectFunding(
+  schedules: RecurringSchedule[],
+  options: FundingProjectionOptions,
+): FundingProjection {
+  const horizon = projectionHorizon(options.startDate, options.months);
+  const endDate = dateOnly(horizon.end);
+  const outflows = projectScheduleOutflows(schedules, horizon.start, horizon.end);
+  const deposits = (options.deposits ?? []).map((deposit, index) => {
+    const timestamp = parseDateOnly(deposit.date, `Deposit ${index + 1} date`);
+    parseExactDecimal(deposit.amount, `Deposit ${index + 1} amount`);
+    if (!deposit.token.trim()) throw new RangeError(`Deposit ${index + 1} token is required`);
+    return { ...deposit, timestamp, index };
+  });
+  // Process same-day outflows first so temporary intraday funding gaps are not hidden by later deposits.
+  const transactions = [
+    ...outflows.map((outflow) => ({ ...outflow, direction: "outflow" as const })),
+    ...deposits
+      .filter((deposit) => deposit.timestamp >= horizon.start && deposit.timestamp < horizon.end)
+      .map((deposit) => ({
+        ...deposit,
+        scheduleId: Number.MAX_SAFE_INTEGER,
+        direction: "inflow" as const,
+      })),
+  ].sort((left, right) =>
+    left.date.localeCompare(right.date) ||
+    (left.direction === right.direction ? 0 : left.direction === "outflow" ? -1 : 1) ||
+    left.timestamp - right.timestamp ||
+    left.scheduleId - right.scheduleId ||
+    ("index" in left ? left.index : 0) - ("index" in right ? right.index : 0),
+  );
+
+  const balances = new Map<string, ExactDecimal>();
+  const reserves = new Map<string, ExactDecimal>();
+  for (const [token, amount] of Object.entries(options.openingBalances)) {
+    if (!token.trim()) throw new RangeError("Opening balance token is required");
+    balances.set(token, parseExactDecimal(amount, `${token} opening balance`));
+  }
+  for (const [token, amount] of Object.entries(options.minimumReserves ?? {})) {
+    if (!token.trim()) throw new RangeError("Reserve token is required");
+    reserves.set(token, parseExactDecimal(amount, `${token} minimum reserve`));
+  }
+
+  const shortfalls = new Map<string, ForecastShortfall>();
+  const reserveBreaches = new Map<string, ForecastShortfall>();
+  for (const [token, reserve] of reserves) {
+    const balance = balances.get(token) ?? zeroExact();
+    if (compareExact(balance, reserve) < 0) {
+      recordWorst(reserveBreaches, dateOnly(horizon.start), token, subtractExact(reserve, balance));
+    }
+  }
+  for (const transaction of transactions) {
+    const balance = balances.get(transaction.token) ?? zeroExact();
+    const amount = parseExactDecimal(transaction.amount, `${transaction.token} transaction amount`);
+    const nextBalance = transaction.direction === "outflow"
+      ? subtractExact(balance, amount)
+      : addExact(balance, amount);
+    balances.set(transaction.token, nextBalance);
+
+    if (nextBalance.units < 0n) {
+      recordWorst(shortfalls, transaction.date, transaction.token, {
+        units: -nextBalance.units,
+        scale: nextBalance.scale,
+      });
+    }
+    const reserve = reserves.get(transaction.token);
+    if (reserve && compareExact(nextBalance, reserve) < 0) {
+      recordWorst(reserveBreaches, transaction.date, transaction.token, subtractExact(reserve, nextBalance));
+    }
+  }
+
+  return {
+    startDate: dateOnly(horizon.start),
+    endDate,
+    shortfalls: [...shortfalls.values()].sort((a, b) => a.date.localeCompare(b.date) || a.token.localeCompare(b.token)),
+    reserveBreaches: [...reserveBreaches.values()].sort((a, b) => a.date.localeCompare(b.date) || a.token.localeCompare(b.token)),
+    endingBalances: Object.fromEntries(
+      [...balances.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([token, amount]) => [token, formatExactDecimal(amount)]),
+    ),
+  };
+}
+
+export function computeFundingProjection(
+  schedules: RecurringSchedule[],
+  options: FundingProjectionOptions,
+): FundingProjection {
+  return projectFunding(schedules.map((schedule) => ({ ...schedule })), {
+    ...options,
+    openingBalances: { ...options.openingBalances },
+    deposits: (options.deposits ?? []).map((deposit) => ({ ...deposit })),
+    minimumReserves: { ...options.minimumReserves },
+  });
+}
+
+export function stressDelayedDeposits(
+  schedules: RecurringSchedule[],
+  options: FundingProjectionOptions,
+  delayDays: number,
+): {
+  original: FundingProjection;
+  delayed: FundingProjection;
+  delayedDepositsOutsideHorizon: ForecastDeposit[];
+} {
+  if (!Number.isInteger(delayDays) || delayDays < 0) {
+    throw new RangeError("Deposit delay must be a non-negative whole number of days");
+  }
+  const delayedDeposits = (options.deposits ?? []).map((deposit) => ({
+    ...deposit,
+    date: dateOnly(parseDateOnly(deposit.date, "Deposit date") + delayDays * 86_400_000),
+  }));
+  const delayedDepositsOutsideHorizon = delayedDeposits.filter((deposit) =>
+    parseDateOnly(deposit.date, "Delayed deposit date") >= projectionHorizon(options.startDate, options.months).end,
+  );
+  return {
+    original: computeFundingProjection(schedules, options),
+    delayed: computeFundingProjection(schedules, { ...options, deposits: delayedDeposits }),
+    delayedDepositsOutsideHorizon,
+  };
+}
+
+export function exportProjectedShortfallsCsv(shortfalls: ForecastShortfall[]): string {
+  const escape = (value: string) => {
+    const safe = /^[=+\-@]/.test(value) ? `'${value}` : value;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+  return [
+    ["date", "token", "amount"].join(","),
+    ...shortfalls.map((shortfall) =>
+      [shortfall.date, shortfall.token, shortfall.amount].map(escape).join(","),
+    ),
+  ].join("\r\n");
+}
+
+export function freezeForecastProjection(
+  schedules: RecurringSchedule[],
+  startDate: Date,
+  months: number,
+): FrozenForecast {
+  const horizon = projectionHorizon(startDate, months);
+  const totals = new Map<string, ExactDecimal>();
+  for (const outflow of projectScheduleOutflows(schedules.map((schedule) => ({ ...schedule })), horizon.start, horizon.end)) {
+    const key = `${outflow.date}\u0000${outflow.token}`;
+    totals.set(
+      key,
+      addExact(totals.get(key) ?? zeroExact(), parseExactDecimal(outflow.amount, "Projected outflow")),
+    );
+  }
+  return {
+    startDate: dateOnly(horizon.start),
+    endDate: dateOnly(horizon.end),
+    projectedOutflows: [...totals.entries()]
+      .map(([key, amount]) => {
+        const [date, token] = key.split("\u0000");
+        return { date, token, amount: formatExactDecimal(amount) };
+      })
+      .sort((a, b) => a.date.localeCompare(b.date) || a.token.localeCompare(b.token)),
+  };
+}
+
+export function measureForecastAccuracy(
+  frozen: FrozenForecast,
+  observations: ForecastOutflowObservation[],
+  completedThrough: string,
+): ForecastAccuracyRow[] {
+  const completedTimestamp = parseDateOnly(completedThrough, "Completed-through date");
+  const startTimestamp = parseDateOnly(frozen.startDate, "Frozen forecast start date");
+  const endTimestamp = parseDateOnly(frozen.endDate, "Frozen forecast end date");
+  const expected = new Map<string, ExactDecimal>();
+  const actual = new Map<string, ExactDecimal>();
+  const display = new Map<string, { date: string; token: string }>();
+  const addObservation = (
+    target: Map<string, ExactDecimal>,
+    observation: ForecastOutflowObservation,
+    label: string,
+  ) => {
+    const timestamp = parseDateOnly(observation.date, `${label} date`);
+    if (timestamp < startTimestamp || timestamp >= endTimestamp || timestamp > completedTimestamp) return;
+    if (!observation.token.trim()) throw new RangeError(`${label} token is required`);
+    const amount = parseExactDecimal(observation.amount, `${label} amount`);
+    const key = `${observation.date}\u0000${observation.token}`;
+    target.set(key, addExact(target.get(key) ?? zeroExact(), amount));
+    display.set(key, { date: observation.date, token: observation.token });
+  };
+  for (const point of frozen.projectedOutflows) addObservation(expected, point, "Frozen forecast");
+  for (const point of observations) addObservation(actual, point, "Actual observation");
+
+  return [...new Set([...expected.keys(), ...actual.keys()])]
+    .map((key) => {
+      const identity = display.get(key)!;
+      const expectedAmount = expected.get(key) ?? zeroExact();
+      const actualAmount = actual.get(key);
+      const difference = actualAmount === undefined
+        ? null
+        : subtractExact(
+          compareExact(actualAmount, expectedAmount) >= 0 ? actualAmount : expectedAmount,
+          compareExact(actualAmount, expectedAmount) >= 0 ? expectedAmount : actualAmount,
+        );
+      return {
+        ...identity,
+        expected: formatExactDecimal(expectedAmount),
+        actual: actualAmount === undefined ? null : formatExactDecimal(actualAmount),
+        absoluteError: difference === null ? null : formatExactDecimal(difference),
+        status: actualAmount === undefined ? "missing" as const : "observed" as const,
+      };
+    })
+    .sort((a, b) => a.date.localeCompare(b.date) || a.token.localeCompare(b.token));
+}
+
 export function computeProjectedOutflowSeries(
   schedules: RecurringSchedule[],
   options: {

@@ -10,6 +10,7 @@ Helper scripts for Accord Protocol.
 | `indexer.js` | **Off-chain indexer** — polls contract events, persists to store, and maintains checkpoints |
 | `keeper-recurring.js` | **Off-chain keeper** — polls due recurring schedules and calls `disburse_recurring` |
 | `query-analytics.js` | **Analytics query CLI** — queries indexed data and prints human-readable tables for spend, treasury flow, and summary metrics |
+| `export_accounting_journal.py` | **Accounting journal exporter** — maps treasury report categories to expense codes using exact decimal totals and writes unmapped categories separately |
 | `status-page.mjs` | **Public status page** — probes the health endpoints of the indexer and the analytics API, maps them to a status and renders `docs/status/index.html` (see [docs/STATUS.md](../docs/STATUS.md)) |
 | `check-supply-chain.mjs` | **Supply-chain gate** — enforces lockfile, source, action-pinning and `--locked` rules, with reviewed expiring exceptions in `supply-chain/exceptions.json` (see `docs/SUPPLY_CHAIN_POLICY.md`) |
 | `flaky-tests.mjs` | **Flakiness tracker** — records per-test history, reports the flakiest tests, quarantine status and weekly trends (see CONTRIBUTING.md) |
@@ -169,6 +170,40 @@ node scripts/query-analytics.js summary --token=USDC
 | `--end=<iso-date>` | Filter ending date (e.g. `2026-09-30`) | None |
 | `--granularity=<g>` | Time bucket granularity: `day`, `week`, or `month` | `day` |
 | `--help`, `-h` | Display usage instructions and available options | — |
+
+---
+
+## export_accounting_journal.py — Accounting Journal Export
+
+Export an accounting journal from a treasury report CSV and an explicit
+category-to-expense-code mapping. The mapping is scoped by network, contract,
+and category; unmapped categories go to a separate CSV rather than receiving a
+default account. Amounts are aggregated with integer decimal arithmetic, and
+the output retains the source network, contract, and asset.
+Aggregated rows include the originating proposal IDs for audit follow-up.
+
+Mapping CSV header:
+
+```csv
+network,contract_id,category,expense_code
+testnet,CONTRACT_ID,Payroll,0012
+```
+
+Example:
+
+```bash
+python scripts/export_accounting_journal.py \
+  --report treasury-report.csv \
+  --mapping category-expense-codes.csv \
+  --output journal.csv \
+  --unmapped-output unmapped-categories.csv
+```
+
+The fixture-based example can be verified with:
+
+```bash
+python -m unittest scripts.test_export_accounting_journal
+```
 
 ---
 
