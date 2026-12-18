@@ -1,5 +1,9 @@
 use std::{
-    collections::BTreeMap, collections::HashMap, env, net::SocketAddr, sync::Arc, time::Duration,
+    collections::{BTreeMap, HashMap},
+    env,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +13,7 @@ use axum::{
     http::{StatusCode, header},
     middleware,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -24,14 +28,24 @@ use tracing_subscriber::EnvFilter;
 mod admin;
 mod alert_rules;
 mod alerts;
+mod benchmarks;
+mod billing;
+mod branding;
+mod costs;
+mod digest;
 mod freshness;
 mod funnel;
+mod http_cache;
+mod integrations;
+mod kpi;
 mod limits;
 mod mail;
 mod reports;
 mod schedule;
 mod scope;
 mod templates;
+mod workflows;
+mod quorum_time;
 
 #[cfg(test)]
 mod contract_tests;
@@ -67,6 +81,8 @@ struct AppState {
     alert_engine: Option<Arc<AlertEngine>>,
     /// Bearer token the write endpoints require; `None` leaves them open.
     admin_token: Option<Arc<str>>,
+    /// Smallest peer cohort `/benchmarks/peers` will publish statistics for.
+    benchmark_min_peers: usize,
     schema: graphql::AccordSchema,
     graphql_timeout: Duration,
 }
@@ -93,6 +109,7 @@ impl AppState {
             limits: Arc::new(Limits::disabled()),
             alert_engine: None,
             admin_token: None,
+            benchmark_min_peers: benchmarks::DEFAULT_MIN_PEERS,
             schema: graphql::build_schema(&graphql::GraphqlConfig::default()),
             graphql_timeout: graphql::GraphqlConfig::default().timeout,
         }
@@ -110,6 +127,11 @@ impl AppState {
 
     fn with_admin_token(mut self, token: Option<Arc<str>>) -> Self {
         self.admin_token = token;
+        self
+    }
+
+    fn with_benchmark_min_peers(mut self, peers: usize) -> Self {
+        self.benchmark_min_peers = peers;
         self
     }
 
@@ -202,6 +224,9 @@ fn app(state: AppState) -> Router {
         .route("/proposals/funnel", get(funnel::list))
         .route("/proposals/{id}", get(proposals::get_detail))
         .route("/spend/by-category", get(spend::by_category))
+        .route("/treasury/kpis", get(kpi::list))
+        .route("/benchmarks/peers", get(benchmarks::peers))
+        .route("/costs/attribution", get(costs::attribution))
         .route("/reports", get(report_api::list))
         .route("/reports/run", post(report_api::run_now))
         .route(
@@ -210,6 +235,36 @@ fn app(state: AppState) -> Router {
                 .put(templates::put)
                 .delete(templates::delete)
                 .layer(DefaultBodyLimit::max(templates::MAX_BODY_BYTES)),
+        )
+        .route("/integrations", get(integrations::list))
+        .route(
+            "/integrations/{id}",
+            put(integrations::put)
+                .delete(integrations::delete)
+                .layer(DefaultBodyLimit::max(integrations::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/branding",
+            get(branding::list)
+                .put(branding::put)
+                .delete(branding::delete)
+                .layer(DefaultBodyLimit::max(branding::MAX_BODY_BYTES)),
+        )
+        .route("/billing", get(billing::get_plan))
+        .route(
+            "/billing/plan",
+            put(billing::update_plan).layer(DefaultBodyLimit::max(billing::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/workflows/webhooks",
+            get(workflows::list)
+                .post(workflows::create)
+                .layer(DefaultBodyLimit::max(workflows::MAX_BODY_BYTES)),
+        )
+        .route("/workflows/webhooks/{id}", delete(workflows::remove))
+        .route(
+            "/workflows/webhooks/{id}/test",
+            post(workflows::test_trigger),
         )
         .route("/alerts", get(alert_api::list))
         .route("/alerts/rules", get(alert_api::rules))
@@ -1396,9 +1451,21 @@ mod proposals {
 
     #[derive(Debug, Serialize)]
     pub(super) struct ErrorDetail {
-        field: String,
-        message: String,
+        pub(crate) field: String,
+        pub(crate) message: String,
+        pub(crate) code: &'static str,
+    }
+
+    pub(super) fn error_detail(
+        field: &str,
+        message: impl Into<String>,
         code: &'static str,
+    ) -> ErrorDetail {
+        ErrorDetail {
+            field: field.to_owned(),
+            message: message.into(),
+            code,
+        }
     }
 
     impl ApiError {
@@ -1913,6 +1980,13 @@ async fn main() -> Result<()> {
         tracing::info!("no REPORT_SCHEDULE configured; scheduled treasury reports are off");
     }
 
+    // Owner digest emails share the report transport and run on their own cron.
+    let digests = Arc::new(digest::DigestConfig::from_env()?);
+    let digest_scheduler = digest::spawn(pool.clone(), Arc::clone(&digests), transport.clone());
+    if digest_scheduler.is_none() {
+        tracing::info!("no OWNER_DIGEST_SCHEDULE configured; owner digest emails are off");
+    }
+
     let limits = Arc::new(Limits::new(&config.limits));
 
     // The engine always runs: it evaluates the rules from `ALERT_RULES` plus
@@ -1972,6 +2046,7 @@ async fn main() -> Result<()> {
                 .filter(|token| !token.is_empty())
                 .map(Arc::from),
         )
+        .with_benchmark_min_peers(benchmarks::min_peers_from_env()?)
         .with_graphql(graphql_config);
     axum::serve(
         listener,
@@ -1982,6 +2057,9 @@ async fn main() -> Result<()> {
     watcher.abort();
     if let Some(scheduler) = scheduler {
         scheduler.abort();
+    }
+    if let Some(digest_scheduler) = digest_scheduler {
+        digest_scheduler.abort();
     }
     Ok(())
 }

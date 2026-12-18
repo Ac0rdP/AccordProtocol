@@ -387,6 +387,55 @@ Contract rejections are not swallowed: they surface as the client's `AccordContr
 
 ---
 
+## Offline Proposal Review
+
+Snapshot proposals, export them as a review folder, check the folder offline,
+and compare a snapshot with live state. These helpers treat bundle contents as
+untrusted historical data: they parse, hash and compare, and never sign or
+submit anything.
+
+```ts
+import {
+  exportReviewFolder,
+  validateReviewFolder,
+  verifySnapshotAgainstLive,
+} from "@accord-protocol/sdk";
+
+// Export: one canonical JSON file per proposal plus manifest.json with ids and SHA-256 digests.
+const snapshots = await Promise.all([1n, 2n].map((id) => client.captureProposalSnapshot(id)));
+const { files, complete, missing } = await exportReviewFolder(snapshots, { requestedIds: [1n, 2n, 3n] });
+// Duplicate ids throw; ids without a snapshot are listed in `missing` and the manifest is marked incomplete.
+
+// Validate offline: lists missing, modified and unlisted files, and rejects paths outside the folder.
+const report = await validateReviewFolder(files);
+
+// Compare with live state: "match", "terms-mismatch", "stale-approvals", "rpc-unavailable" or "wrong-contract".
+const result = await verifySnapshotAgainstLive(snapshot, (id) => client.captureProposalSnapshot(BigInt(id)));
+```
+
+### Review bundles: export, checksum, compare
+
+A review bundle is one proposal plus its approvals, as plain JSON a reviewer can open without a wallet. Treat it as untrusted historical data: none of these functions signs, submits or calls RPC (except the export, which only reads).
+
+```ts
+// Export from one consistent ledger view. The latest ledger is read before and after the
+// proposal and approver reads; if they differ the export throws instead of mixing ledgers.
+const bundle = await client.exportProposalReviewBundle(7n);
+
+// Checksum over canonical content: key order and approval order do not matter,
+// any value change (even one unit of a payment) does.
+const digest = await proposalReviewBundleDigest(bundle);
+//   or from a file:  accord review-checksum ./proposal-7.json
+
+// Compare two bundles of the same proposal: terms, status and the approval set.
+// Bundles for a different network, treasury or proposal id are rejected.
+const diff = diffProposalReviewBundles(older, newer);
+```
+
+**Integrity versus authenticity.** The digest proves the content has not changed since the digest was computed (integrity). It does not prove who produced the bundle or that its contents are true (authenticity): anyone can edit a bundle and recompute the digest. Share the digest through a separate trusted channel, or sign it, and check live state before acting.
+
+The frontend viewer at `/offline-review` opens a bundle from a local file with no RPC or wallet calls.
+
 ## Testing Harness
 
 `MockAccordContract` is a deterministic, in-memory contract with the same method names and signatures as `AccordClient` for the proposal lifecycle (create, approve, revoke, execute, recurring proposals, paging, approval progress). It follows the on-chain rules — ids from 1, per-proposal quorum snapshots, weighted approvals, deadline expiry, time-locks, freeze — and throws the same `AccordContractError` codes. Transaction hashes, ledgers and event ids are counter-based, so assertions are stable.

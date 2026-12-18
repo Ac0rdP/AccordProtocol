@@ -271,6 +271,25 @@ export function suggestCoverage(
   };
 }
 
+const PRIVATE_AVAILABILITY_KEYS = new Set(["availability", "windows", "availableAt", "note"]);
+
+/**
+ * Removes private availability schedules from a hypothetical export.
+ * Governance comparison briefs must not include when an owner is reachable.
+ */
+export function omitPrivateAvailability(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => omitPrivateAvailability(entry));
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (PRIVATE_AVAILABILITY_KEYS.has(key)) continue;
+      out[key] = omitPrivateAvailability(child);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function formatHour(hour: number): string {
   return `${String(hour).padStart(2, "0")}:00`;
 }

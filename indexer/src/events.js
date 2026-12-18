@@ -68,14 +68,19 @@ export function parseTokenTransferEvent(event, tokenNames, treasuryAddress, targ
   };
 }
 
-export function parseAccordEvent(event, treasuryAddress, target) {
+/**
+ * @param {object} [options]
+ * @param {(topic: string) => boolean} [options.isKnownTopic]  decides which topics are Accord events;
+ *   defaults to the static catalog, the schema registry passes its own
+ */
+export function parseAccordEvent(event, treasuryAddress, target, { isKnownTopic } = {}) {
   const contractId = String(event.contractId ?? "").toLowerCase();
   if (contractId !== treasuryAddress.toLowerCase()) return null;
   if (!Array.isArray(event.topic) || event.topic.length === 0) return null;
 
   const topicName = decodeScVal(event.topic[0]);
-  const schema = getEventSchema(topicName);
-  if (!schema) return null; // Not an Accord protocol event from the catalog
+  const known = isKnownTopic ? isKnownTopic(topicName) : Boolean(getEventSchema(topicName));
+  if (!known) return null; // Not an Accord protocol event from the catalog
 
   const payload = decodeScVal(event.value);
   const ledger = Number(event.ledger);
@@ -115,5 +120,102 @@ export function parseAccordEvent(event, treasuryAddress, target) {
     ledger,
     transactionHash,
     occurredAt: new Date(event.ledgerClosedAt).toISOString(),
+  };
+}
+
+/**
+ * Time from proposal creation until cumulative historical approval weight
+ * first reaches quorum (#1229).
+ *
+ * `seconds` is null when the duration is unknown. An instant crossing is 0,
+ * which is never used as a stand-in for missing data.
+ * A later revocation does not erase the first crossing.
+ * Events are scoped to the requested network and treasury.
+ */
+export function reconstructTimeToFirstQuorum({
+  network,
+  treasury,
+  proposalId,
+  quorumWeight,
+  createdAt,
+  events,
+}) {
+  const unknown = (reason) => ({ status: "unknown", seconds: null, reason, crossedAt: null });
+
+  if (
+    typeof network !== "string" ||
+    network.trim() === "" ||
+    typeof treasury !== "string" ||
+    treasury.trim() === "" ||
+    proposalId === undefined ||
+    proposalId === null ||
+    proposalId === "" ||
+    typeof quorumWeight !== "number" ||
+    !Number.isFinite(quorumWeight) ||
+    quorumWeight < 1 ||
+    typeof createdAt !== "string" ||
+    Number.isNaN(Date.parse(createdAt)) ||
+    !Array.isArray(events)
+  ) {
+    return unknown("missing_configuration");
+  }
+
+  const createdMs = Date.parse(createdAt);
+  const treasuryKey = treasury.toLowerCase();
+  const scoped = [];
+
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index];
+    if (!event || (event.topic !== "approved" && event.topic !== "revoked")) continue;
+    if (event.network !== network) continue;
+    const eventTreasury = String(event.contractId ?? event.treasury ?? "").toLowerCase();
+    if (eventTreasury !== treasuryKey) continue;
+    const payload = event.payload ?? {};
+    if (String(payload.id) !== String(proposalId)) continue;
+
+    const at = Date.parse(event.occurredAt ?? "");
+    const weight = Number(payload.weight);
+    const approver = payload.approver;
+    if (
+      Number.isNaN(at) ||
+      !Number.isFinite(weight) ||
+      weight < 0 ||
+      approver === undefined ||
+      approver === null ||
+      String(approver) === ""
+    ) {
+      return unknown("missing_configuration");
+    }
+
+    scoped.push({
+      index,
+      at,
+      kind: event.topic,
+      approver: String(approver),
+      weight,
+    });
+  }
+
+  scoped.sort((a, b) => a.at - b.at || a.index - b.index);
+
+  const active = new Map();
+  let crossedAt = null;
+  for (const action of scoped) {
+    if (action.kind === "approved") active.set(action.approver, action.weight);
+    else active.delete(action.approver);
+
+    let sum = 0;
+    for (const weight of active.values()) sum += weight;
+    if (crossedAt === null && sum >= quorumWeight) crossedAt = action.at;
+  }
+
+  if (crossedAt === null) return unknown("quorum_not_reached");
+  const seconds = Math.floor((crossedAt - createdMs) / 1000);
+  if (seconds < 0) return unknown("missing_configuration");
+  return {
+    status: "known",
+    seconds,
+    reason: null,
+    crossedAt: new Date(crossedAt).toISOString(),
   };
 }

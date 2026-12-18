@@ -16,6 +16,7 @@ Helper scripts for Accord Protocol.
 | `flaky-tests.mjs` | **Flakiness tracker** — records per-test history, reports the flakiest tests, quarantine status and weekly trends (see CONTRIBUTING.md) |
 | `security-controls.mjs` | **Security and compliance controls** — enforces role-aware preflight for treasury recipients, supports privacy export/redaction with retention exceptions, and writes/verifies hash-chained audit records (see [docs/SECURITY.md](../docs/SECURITY.md)) |
 | `sso-controls.mjs` | **Enterprise SSO** — verifies SAML/OIDC sign-ins against pinned IdP keys, just-in-time provisions team users from IdP groups, and enforces session lifetime, idle timeout and step-up re-authentication (see [docs/OPERATIONS.md](../docs/OPERATIONS.md#sso-operations-saml--oidc)) |
+| `accounting-journal.mjs` | **Accounting journal** - exact-decimal treasury postings with linked reversals, opening balances, period close and a month-end checklist; run `node --test scripts/accounting-journal.test.mjs` |
 
 ### Security controls
 

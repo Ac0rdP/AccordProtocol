@@ -619,3 +619,125 @@ export function computeRecurringForecast(
     runway,
   };
 }
+
+export type ForecastScenario = {
+  id: string;
+  name: string;
+  currentBalance: number;
+  schedules: RecurringSchedule[];
+};
+
+export function createForecastScenario(
+  name: string,
+  schedules: RecurringSchedule[],
+  currentBalance = 0,
+): ForecastScenario {
+  return {
+    id: `scenario-${name.toLowerCase().replace(/\s+/g, "-")}`,
+    name,
+    currentBalance,
+    schedules: schedules.map((s) => ({ ...s })),
+  };
+}
+
+export function updateScenarioSchedule(
+  scenario: ForecastScenario,
+  scheduleId: string,
+  patch: Partial<RecurringSchedule>,
+): ForecastScenario {
+  return {
+    ...scenario,
+    schedules: scenario.schedules.map((s) =>
+      s.id === scheduleId ? { ...s, ...patch } : { ...s },
+    ),
+  };
+}
+
+export type SettlementCashEvent = {
+  id: string;
+  date: string;
+  kind: "inflow" | "outflow";
+  amount: number;
+};
+
+export type FundingGapReport = {
+  closingBalance: number;
+  worstIntradayDeficit: number;
+  deficitDates: string[];
+};
+
+export function calculateFundingGapsByDate(
+  startingBalance: number,
+  events: SettlementCashEvent[],
+): FundingGapReport {
+  const sorted = [...events].sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.kind !== b.kind) return a.kind === "outflow" ? -1 : 1;
+    return a.id.localeCompare(b.id);
+  });
+
+  let balance = startingBalance;
+  let minBalance = startingBalance;
+  const deficitDates = new Set<string>();
+
+  for (const ev of sorted) {
+    balance += ev.kind === "inflow" ? ev.amount : -ev.amount;
+    if (balance < 0) {
+      deficitDates.add(ev.date);
+    }
+    if (balance < minBalance) {
+      minBalance = balance;
+    }
+  }
+
+  return {
+    closingBalance: balance,
+    worstIntradayDeficit: minBalance < 0 ? Math.abs(minBalance) : 0,
+    deficitDates: Array.from(deficitDates),
+  };
+}
+
+export type CashPlanPoint = {
+  date: string;
+  asset: string;
+  balance: number;
+};
+
+export type CashPlanDiffRow = {
+  date: string;
+  asset: string;
+  planABalance: number;
+  planBBalance: number;
+  difference: number;
+};
+
+export function compareCashPlans(
+  planA: CashPlanPoint[],
+  planB: CashPlanPoint[],
+): CashPlanDiffRow[] {
+  const index = new Map<string, { date: string; asset: string; a: number; b: number }>();
+
+  for (const pt of planA) {
+    const key = `${pt.date}::${pt.asset}`;
+    const entry = index.get(key) ?? { date: pt.date, asset: pt.asset, a: 0, b: 0 };
+    entry.a = pt.balance;
+    index.set(key, entry);
+  }
+
+  for (const pt of planB) {
+    const key = `${pt.date}::${pt.asset}`;
+    const entry = index.get(key) ?? { date: pt.date, asset: pt.asset, a: 0, b: 0 };
+    entry.b = pt.balance;
+    index.set(key, entry);
+  }
+
+  return Array.from(index.values())
+    .sort((x, y) => x.date.localeCompare(y.date) || x.asset.localeCompare(y.asset))
+    .map((entry) => ({
+      date: entry.date,
+      asset: entry.asset,
+      planABalance: entry.a,
+      planBBalance: entry.b,
+      difference: entry.b - entry.a,
+    }));
+}

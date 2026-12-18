@@ -42,16 +42,52 @@
 | `initialize(owners, threshold)`                                       | One-shot init — sets owners and M-of-N threshold | Deployment script only       |
 | `create_proposal(proposer, to, amount, token, description, deadline)` | Creates a transfer proposal                      | Proposal creation form       |
 | `approve(approver, proposal_id)`                                      | Owner casts an approval vote                     | Proposal card approve button |
+| `abstain(abstainer, proposal_id)`                                     | Owner records a non-approval participation vote  | Proposal card abstain button |
+| `revoke_abstention(abstainer, proposal_id)`                           | Owner removes a previously recorded abstention   | Proposal card revoke-abstain |
+| `soft_approve(supporter, proposal_id)`                                 | Owner records positive support with zero quorum weight | Proposal card soft-approve |
+| `revoke_soft_approval(supporter, proposal_id)`                         | Owner removes a previous soft approval           | Proposal card revoke-soft |
 | `revoke(approver, proposal_id)`                                       | Owner withdraws their approval                   | Proposal card revoke button  |
 | `execute(executor, proposal_id)`                                      | Executes a Ready proposal, transfers tokens      | Proposal card execute button |
+| `simulate_proposal(proposer, transfers, description, deadline, category)` | Validates a transfer draft and returns requirements and deterministic work counts | Proposal form preflight |
 | `get_proposal(proposal_id)`                                           | Reads a single proposal                          | Proposal detail page         |
 | `get_proposals_paged(offset, limit)`                                  | Paginated proposal list                          | Dashboard list               |
 | `get_owners()`                                                        | Returns owner list                               | Settings / owners panel      |
 | `get_threshold()`                                                     | Returns approval threshold                       | Dashboard header stat        |
 | `is_owner(address)`                                                   | Checks ownership for a connected wallet          | Wallet-connected gating      |
 | `has_approved(proposal_id, owner)`                                    | Per-owner approval flag                          | Approval bar UI              |
+| `create_proposal_with_deps(proposer, ... deps)`                       | Creates proposal with parent dependencies        | Dependency graph composer    |
+| `set_proposal_dependencies(proposer, id, deps)`                        | Sets dependencies for a pending proposal         | Dependency graph editor      |
+| `get_proposal_dependencies(id)`                                       | Returns declared parent proposal IDs             | Dependency visualizer        |
+| `check_proposal_dependencies(id)`                                     | Validates if all dependencies have executed      | Execution gate check         |
+| `create_treasury_limit_proposal(proposer, token, limit, window, ...)`  | Creates per-asset treasury spend limit proposal  | Treasury policy settings     |
+| `get_asset_treasury_accounting(token)`                                | Returns per-asset treasury accounting record     | Treasury balance/limit panel |
+| `add_comment(author, proposal_id, text, reference_hash)`              | Appends an owner comment (optional 32-byte hash) | Proposal discussion panel    |
+| `get_comments(proposal_id)`                                           | Returns all comments on a proposal               | Proposal discussion panel    |
+| `get_comments_paged(proposal_id, offset, limit)`                      | Paginated comments slice (capped at 50)          | Proposal discussion panel    |
+| `get_comment_count(proposal_id)`                                      | Returns total comments on a proposal             | Proposal card / header count |
+| `set_discussion_reference(setter, proposal_id, uri, hash)`            | Links or updates an off-chain thread URI + hash  | Proposal discussion link     |
+| `get_discussion_reference(proposal_id)`                               | Returns linked discussion reference if present   | Proposal discussion link     |
+| `clear_discussion_reference(clearer, proposal_id)`                    | Removes linked discussion reference              | Proposal discussion link     |
+| `migrate_to_v7(approvers)`                                            | Upgrades storage schema `6` → `7` (or `migrate_storage`) | Operator migration script |
+| `amend_proposal(proposer, proposal_id, transfers, description, deadline, category)` | Amends a transfer proposal before quorum | Proposal detail edit action |
+| `amend_proposal_metadata(proposer, proposal_id, description, deadline, category)` | Amends metadata while preserving the proposal kind | Proposal detail edit action |
+| `amend_proposal_recipients(proposer, proposal_id, transfers)`         | Amends recipients/amounts for a transfer proposal | Proposal detail edit action |
+| `get_proposal_amendments(proposal_id)`                                | Returns append-only amendment snapshots          | Proposal version history |
+| `migrate_to_v8(approvers)`                                            | Upgrades storage schema `7` → `8` (or `migrate_storage`) | Operator migration script |
 
 See [EVENTS.md](./EVENTS.md) for a full catalog of events emitted by the contract and parsed by the off-chain indexer.
+
+`simulate_proposal` runs the same authorization, role, frozen-state, transfer,
+spending-limit, description, and deadline validation as `create_proposal`, in
+the same order, but does not allocate an ID, write proposal state, or emit an
+event. Existing storage entries read during validation still receive their
+normal TTL extensions. Its result lists the proposer's required `Proposer`
+authorization and role, snapshotted quorum weight, transfer/distinct-token
+counts, owner spending limit checks, minimum state writes, and the event count
+that submission would produce. These are deterministic contract-work counts,
+not CPU instructions, memory bytes, fee estimates, or a guarantee of
+transaction success against later state changes. Clients needing exact Soroban resource and fee estimates
+must still simulate the real submission through Soroban RPC.
 
 ## 3. Storage Layout (Soroban)
 
@@ -70,7 +106,13 @@ All instance-storage keys share **one** `LedgerEntry` (the contract instance). T
 | `ACTCNT` | `u32`  | Active proposal count (budget guard)      | 518,400 / 17,280                 |
 | `TWGT`   | `u32`  | Cached total owner weight                  | 518,400 / 17,280                 |
 | `TLOCK`  | `u64`  | Time-lock delay in seconds (0 = disabled) | 518,400 / 17,280                 |
+| `UPGSTG` | `PendingUpgrade` | Staged WASM hash and earliest execution timestamp | 518,400 / 17,280        |
 | `STOVER` | `u32`  | Storage-schema version (see [Storage Schema Versioning](#storage-schema-versioning)) | 518,400 / 17,280                 |
+| `GUARDS` | `GuardianQuorumConfig` | Guardian set and quorum for social recovery | 518,400 / 17,280        |
+| `SRNEXT` | `u64`  | Monotonic social-recovery request ID counter | 518,400 / 17,280              |
+| `("AFRZ", token)` | `bool` | Scoped freeze for one asset      | 518,400 / 17,280                 |
+| `("KFRZ", kind)`  | `bool` | Scoped freeze for one proposal kind | 518,400 / 17,280              |
+| `("OPAUSE", token)` | `bool` | Pause all treasury outflows for one asset | 518,400 / 17,280         |
 
 **Instance entry cost**: all instance keys together occupy roughly **~150 bytes** XDR-encoded (rounds to 1 KB for billing) → **~0.052 XLM per 30 days** (see [Storage Cost Methodology](#storage-cost-methodology) below).
 
@@ -81,8 +123,17 @@ Each key is a separate `LedgerEntry` with its own independently tracked TTL.
 | Key                   | Type               | Description                                | TTL — bump / threshold (ledgers) | Approx. cost (XLM / 30 days) |
 | --------------------- | ------------------ | ------------------------------------------ | -------------------------------- | ---------------------------- |
 | `OWNERS`              | `Map<Address,u32>` | Owner address → voting weight map (max 20) | 518,400 / 17,280                 | ~0.052 XLM                   |
+| `("DELEG", delegator)` | `Delegation`       | Per-delegator outgoing delegation          | 518,400 / 17,280                 | ~0.052 XLM                   |
+| `("DLGWT", delegate)` | `u32`              | Indexed active incoming delegated weight   | 518,400 / 17,280                 | ~0.052 XLM                   |
 | `("PROP", id)`        | `Proposal`         | Per-proposal state                         | 518,400 / 17,280                 | ~0.052 XLM                   |
 | `("APPR", id, owner)` | `u32`              | Per-owner approval weight per proposal     | 518,400 / 17,280                 | ~0.052 XLM                   |
+| `("SREC", id)`        | `SocialRecoveryRequest` | Guardian-quorum recovery request      | 518,400 / 17,280                 | ~0.052 XLM                   |
+| `("ABST", id, owner)` | `u32`              | Per-owner abstention weight per proposal; participation-only and never approval weight | 518,400 / 17,280 | ~0.052 XLM |
+| `("SOFT", id, owner)` | `u32`              | Per-owner soft-approval participation weight; never approval/quorum weight | 518,400 / 17,280 | ~0.052 XLM |
+| `("PCOMM", id)`       | `Vec<ProposalComment>` | Bounded proposal comments (up to 50 entries, 500 text bytes each) | 518,400 / 17,280 | ~0.052 XLM |
+| `("PDISC", id)`       | `DiscussionReference` | Optional off-chain discussion URI and integrity hash | 518,400 / 17,280 | ~0.052 XLM |
+| `("SANCH", id)`       | `StreamRateAnchor` | Continuous-stream rate-change anchor preserving accrued balance | 518,400 / 17,280 | ~0.052 XLM |
+| `("PAMD", id)`        | `Vec<ProposalAmendment>` | Append-only proposal amendment snapshots (capped at 50) | 518,400 / 17,280 | ~0.052 XLM |
 
 ### Proposal Struct Fields
 
@@ -101,6 +152,84 @@ quorum_weight    u32           (threshold snapshotted at proposal creation)
 category         ProposalCategory
 ```
 
+### Abstention Participation
+
+An owner may hold at most one of two mutually exclusive proposal-voting records:
+approval or abstention. `abstain` uses the same owner and Approver-role
+authorization as `approve`, and is blocked in frozen state. An abstention stores
+the owner's effective voting weight under `("ABST", proposal_id, owner)`, but
+does not modify `Proposal.approvals` or `Proposal.approval_weight`; therefore
+it cannot make a proposal Ready or contribute to execution quorum.
+
+Participation weight is the sum of binding approval weight plus abstention
+weight plus soft-approval weight. Because each owner has only one vote record
+per proposal, these categories do not overlap. The read views expose
+abstention count/weight, soft-approval count/weight, and participation weight.
+Revoking a participation or soft vote removes only that record and leaves
+binding approval state unchanged.
+
+### Soft Approval
+
+`soft_approve` is a distinct, positive support vote for an owner with the
+Approver role. It stores the owner's effective weight under
+`("SOFT", proposal_id, owner)` for participation/support reporting, but it
+never changes `Proposal.approvals`, `Proposal.approval_weight`, `ready_at`,
+or proposal status. Soft approval is mutually exclusive with binding approval
+and abstention. Owners revoke it with `revoke_soft_approval` before changing
+to a binding approval or abstention. The same auth, owner/role, frozen-state,
+proposal-status, and duplicate-vote precedence is used for every vote path.
+
+### Delegation
+
+An owner may delegate their voting weight to another current owner with
+`create_delegation(delegator, delegate, weight, expiry)`. The delegator must
+authenticate, hold the `Approver` role, and delegate no more than their raw
+owner weight. The delegate must be a different current owner, the weight must
+be positive, and the expiry must be a concrete future timestamp. A new
+delegation replaces any existing outgoing delegation, so each delegator has at
+most one `("DELEG", delegator)` entry.
+
+Incoming delegated weight is capped independently of an owner's raw weight:
+the absolute cap is `max(1, floor(TWGT * MAXOWNP / 100))`, where `MAXOWNP` is
+the governance-configured maximum single-owner weight percentage. Only active
+delegations from other owners count toward the cap; self-delegations and
+expired delegations are ignored. `create_delegation` rejects a replacement that
+would exceed the cap and leaves the previous delegation unchanged.
+
+`renew_delegation` extends the expiry of an existing delegation without
+changing its weight or creating a second record. The new expiry must be later
+than both the current time and the previous expiry, so renewal can only
+lengthen a delegation. `revoke_delegation` removes the caller's outgoing
+delegation. Each mutation emits a versioned typed event.
+
+`("DLGWT", delegate)` is a rebuildable index of active incoming delegated
+weight. It is maintained on create/renew/revoke and rebuilt by the `2` → `3`
+storage migration. `get_delegated_weight` recomputes from the authoritative
+delegation entries, while `get_delegate_weight_cap` exposes the current cap.
+
+### Asset Outflow Pause
+
+A guardian may pause every treasury outflow of one asset with
+`set_asset_outflow_pause(guardian, token, paused)` or the convenience
+`pause_asset_outflows` / `resume_asset_outflows` entrypoints. The token must be
+a valid token contract, and the guardian check mirrors `freeze_asset`; no RBAC
+role or owner co-signers are involved. The pause remains callable during a
+global freeze so it can be used as an emergency control.
+
+The flag lives at `("OPAUSE", token)` in instance storage and defaults to
+`false` when absent. It is enforced only at the final treasury-movement
+boundary: transfer, DEX swap, yield deposit, stream claims, pull-payment
+claims, recurring disbursements, and escrow releases. Proposal creation,
+approval, governance-executable proposals, registry/router/venue configuration,
+reservations, refunds, and yield withdrawals back to the treasury remain
+available. A paused outflow returns `AssetOutflowPaused` even if the proposal
+was created and approved before the pause.
+
+Each change emits `AssetOutflowPauseChangedEvent` under the
+`asset_outflow_pause` topic. `is_asset_outflow_paused` exposes the current flag.
+The `3` → `4` storage migration accepts the new layout without a backfill
+because a missing `("OPAUSE", token)` key already reads as `false`.
+
 ### Key Naming Conventions
 
 Soroban storage keys must be **short symbols** (≤ 9 bytes) because the XDR `Symbol` type allocates one byte per character with no heap overhead — longer names would require a `Bytes` type, adding allocation overhead and increasing each key's on-chain storage footprint.
@@ -118,14 +247,25 @@ Accord uses two patterns:
 | `TLOCK`  | Time-lock delay in seconds          |
 | `TWGT`   | Cached total owner weight           |
 | `STOVER` | Storage-schema version              |
+| `GUARDS` | Guardian set and quorum for social recovery |
+| `SRNEXT` | Social-recovery request ID counter  |
 | `OWNERS` | Owner address → weight map          |
 
 **Tuple keys** — two- or three-part tuples for per-entity records, where the first element is a short symbol namespace:
 
 | Tuple                 | Description                                             |
 | --------------------- | ------------------------------------------------------- |
+| `("DELEG", delegator)` | Outgoing delegation record for one delegator           |
+| `("DLGWT", delegate)` | Indexed active incoming delegated weight                |
 | `("PROP", id)`        | Proposal record keyed by proposal ID (u64)              |
 | `("APPR", id, owner)` | Approval flag keyed by proposal ID and approver address |
+| `("PDEP", id)`        | Proposal dependency DAG parent IDs list (`Vec<u64>`)   |
+| `("TRLIM", token)`    | Per-asset treasury spending limit (`i128`)             |
+| `("TRWIND", token)`   | Per-asset treasury spending window seconds (`u64`)     |
+| `("TRSPENT", token)`  | Per-asset treasury spent tracker (`SpentTracker`)      |
+| `("TRTOT", token)`    | Per-asset treasury lifetime total spent (`i128`)       |
+| `("PCOMM", id)`       | Proposal comments list (`Vec<ProposalComment>`)         |
+| `("PDISC", id)`       | Proposal discussion reference (`DiscussionReference`)   |
 
 Tuples are preferred over concatenated strings because Soroban hashes the entire key structure natively — string concatenation would require heap allocation and introduces ambiguity (`"PROP1"` vs `"PRO" + "P1"` are indistinguishable as strings, but distinct as tuples). Tuple keys are zero-copy, structurally unambiguous, and compose cleanly with Soroban's type-safe storage API.
 
@@ -138,13 +278,30 @@ The contract records an explicit **storage-schema version** in instance storage 
 | Version | Written by | Keys introduced in this version |
 | ------- | ---------- | ------------------------------- |
 | `0` (implicit) | — | Pre-versioning / legacy deployments: the `STOVER` key does not exist, so `get_storage_version` returns `0`. Covers the original layout (`INIT`, `THRESH`, `OWNERS`, `NEXT`, `ACTCNT`, `TLOCK`, `("PROP", id)`, `("APPR", id, owner)`) and any keys added before versioning was introduced. |
-| `1` (current) | `initialize`, `migrate_to_weighted_governance`, `migrate_to_rbac` | Weighted governance (`TWEIGHT`, per-owner weights inside `OWNERS`), single-owner weight cap (`MAXOWNP`), RBAC (`("ROLES", address)`, `("RMEM", role)`, `ROLEVER`), recurring-payment schedules (`("RECUR", id)`, `RPNEXT`, `ACTREC`), delegations (`("DELEG", delegator)`), spending (`("SLIM", owner, token)`, `("OSLIM", owner)`, `("SPENT", owner, token)`), the governance-migration flag (`GOVVER`), the active-set guard (`ACTIDS`), and the schema marker itself (`STOVER`). |
+| `1` | `initialize`, `migrate_to_weighted_governance`, `migrate_to_rbac` | Weighted governance (`TWEIGHT`, per-owner weights inside `OWNERS`), single-owner weight cap (`MAXOWNP`), RBAC (`("ROLES", address)`, `("RMEM", role)`, `ROLEVER`), recurring-payment schedules (`("RECUR", id)`, `RPNEXT`, `ACTREC`), delegations (`("DELEG", delegator)`), spending (`("SLIM", owner, token)`, `("OSLIM", owner)`, `("SPENT", owner, token)`), the governance-migration flag (`GOVVER`), the active-set guard (`ACTIDS`), and the schema marker itself (`STOVER`). |
+| `2` | `migrate_to_v2`, `migrate_to_abstention_storage`, `migrate_storage` | Proposal dependency graph (`("PDEP", proposal_id)`), per-asset treasury limits/accounting (`("TRLIM", token)`, `("TRWIND", token)`, `("TRSPENT", token)`, `("TRTOT", token)`), abstentions (`("ABST", id, owner)`) and soft approvals (`("SOFT", id, owner)`), guardian-quorum social recovery (`GUARDS`, `SRNEXT`, `("SREC", id)`), scoped emergency freezes (`("AFRZ", token)`, `("KFRZ", kind)`), and the `RotateOwner` proposal kind. `migrate_to_v2` and `migrate_to_abstention_storage` remain compatible entrypoints that stamp this version. |
+| `3` | `migrate_storage` | Rebuildable incoming-delegation weight index (`("DLGWT", delegate)`) supporting the incoming delegation weight cap and expiry renewal. |
+| `4` | `initialize`, `migrate_storage` | Per-asset outflow pause flags (`("OPAUSE", token)`), which reject treasury outflows for one asset while leaving governance and unrelated assets available. |
+| `5` | `initialize`, `migrate_storage` | Staged-upgrade record (`UPGSTG`) holding the pending WASM hash, staging timestamp, first co-signer, and `execute_after` derived from `TLOCK`. |
+| `6` | `initialize`, `migrate_storage` | Recursive `ProposalKind::Batch(Vec<ProposalKind>)` stored inside `("PROP", id)`; no new top-level storage key. |
+| `7` | `initialize`, `migrate_storage`, `migrate_to_v7` | Proposal comments (`("PCOMM", id)`) and optional discussion references (`("PDISC", id)`). Missing keys read as empty/none, so no backfill is needed. |
+| `8` | `initialize`, `migrate_storage`, `migrate_to_v8` | Proposal amendment history (`("PAMD", id)`) containing append-only snapshots. Missing keys read as an empty list, so no backfill is needed. |
+| `9` | `initialize`, `migrate_storage`, `migrate_to_v9` | Recurring-payment cap/top-up fields in `ModifyRecurringParams` and `RecurringPaymentModifiedEvent`; existing schedule records need no backfill. |
+| `10` (current) | `initialize`, `migrate_storage`, `migrate_to_v10` | Continuous-stream rate anchors (`("SANCH", id)`) preserving accrued balances across governed rate changes. Missing anchors use the original schedule formula. |
 
 **Upgrade path between versions:**
 
 - **`0` → `1` (legacy deployment):** deploy the current WASM with `upgrade`, then run `migrate_to_weighted_governance` (when `is_governance_migrated` is `false`) and `migrate_to_rbac` (when `get_role_version` is `0`). Each migration stamps `STOVER` with the current version when it completes. Confirm the result with `get_storage_version`.
 - **Fresh deployment:** `initialize` writes `STOVER = STORAGE_SCHEMA_VERSION` directly, so a newly deployed contract never reports `0`.
-- **`1` → `2` (future):** the release that bumps the version must list the keys it adds in the table above and ship a migration that re-stamps `STOVER`. Until such a migration exists, do not assume a contract reporting an older version is compatible with a newer WASM.
+- **`1` → `2`:** run `migrate_storage(approvers, 1, 2)`. The registry `SUPPORTED_STORAGE_VERSIONS` lists every readable layout; `migrate_storage` requires the caller's `from_version` to equal the recorded version, refuses unknown or newer targets, and refuses skipped, repeated, or backward steps. Legacy (`0`) deployments must finish the legacy migrations first. `migrate_to_v2` and `migrate_to_abstention_storage` remain compatible entrypoints that stamp the same version.
+- **`2` → `3`:** run `migrate_storage(approvers, 2, 3)`. The migration rebuilds every `("DLGWT", delegate)` entry from active `("DELEG", delegator)` records before stamping `STOVER = 3`.
+- **`3` → `4`:** run `migrate_storage(approvers, 3, 4)`. No backfill is needed because a missing `("OPAUSE", token)` key reads as `false`; the migration stamps `STOVER = 4`.
+- **`4` → `5`:** run `migrate_storage(approvers, 4, 5)`. No backfill is needed because a missing `UPGSTG` key already means "no staged upgrade"; the migration stamps `STOVER = 5`.
+- **`5` → `6`:** run `migrate_storage(approvers, 5, 6)`. No backfill is needed because no new storage key is introduced; the recursive batch proposal kind only affects the serialized shape of `("PROP", id)` records written after the upgrade, and the migration stamps `STOVER = 6`.
+- **`6` → `7`:** run `migrate_storage(approvers, 6, 7)` or the compatibility entrypoint `migrate_to_v7(approvers)`. No backfill is needed: absent comment and discussion keys read as an empty list and `None`, respectively; the migration stamps `STOVER = 7`.
+- **`7` → `8`:** run `migrate_storage(approvers, 7, 8)` or the compatibility entrypoint `migrate_to_v8(approvers)`. No backfill is needed: an absent `("PAMD", id)` key reads as an empty amendment history; the migration stamps `STOVER = 8`.
+- **`8` → `9`:** run `migrate_storage(approvers, 8, 9)` or `migrate_to_v9(approvers)`. No backfill is needed: existing recurring schedules retain their current `total_cap` and `total_disbursed`; the migration stamps `STOVER = 9`.
+- **`9` → `10`:** run `migrate_storage(approvers, 9, 10)` or `migrate_to_v10(approvers)`. No backfill is needed: streams without `("SANCH", id)` retain the original accrued formula; the migration stamps `STOVER = 10`.
 
 Because the version key lives in the shared instance entry, it is bumped by the same threshold-and-bump policy as every other instance key (see [Bump-on-Access Strategy and Configuration](#bump-on-access-strategy-and-configuration)).
 
@@ -401,14 +558,16 @@ Grant and revoke flow through governance: `ProposalKind::GrantRole(Address, Role
 
 | Gate | Entrypoints | Rule |
 |------|-------------|------|
-| **Role: Proposer** | All `create_*_proposal` entrypoints (transfers, owner/weight/threshold/spending-limit changes, recurring schedules, grant/revoke role) | Caller must hold `Proposer`. Non-owner proposers may draft; owner proposers still get spending-limit checks. |
+| **Role: Proposer** | All `create_*_proposal` entrypoints (transfers, atomic batches, owner/weight/threshold/spending-limit changes, recurring schedules, grant/revoke role) | Caller must hold `Proposer`. Non-owner proposers may draft; owner proposers still get spending-limit checks. |
 | **Owner + Role: Approver** | `approve`, `revoke` | Caller must be an **owner** (source of voting weight) **and** hold `Approver`. |
 | **Role: Executor** | `execute`, `cancel_expired` | Caller must hold `Executor` (may be a keeper that is not an owner). |
 | **Permissionless keeper** | `sweep_expired` | Any authenticated caller may sweep expired IDs; no role is required and the entrypoint remains callable while frozen. |
 | **Proposal proposer** | `cancel_proposal` | Only the original proposer may cancel a proposal that is still `Pending`. |
-| **Owner-weight (not role)** | `set_guardian`, `freeze` / `unfreeze`, `upgrade`, `migrate_to_weighted_governance`, `migrate_to_rbac`, `set_max_single_owner_weight_pct` | Distinct owner co-signers whose combined weight reaches threshold (`require_weighted_approvers`). Roles alone are insufficient. |
-| **Guardian-only** | `freeze` (after guardian is set) | Guardian address must match; separate from RBAC roles. |
-| **Ungated (read-only)** | `get_*` views, `is_owner`, `has_approved`, `has_role`, `get_roles`, `get_role_members`, `get_role_version`, `disburse_recurring` (public crank) | No role or owner check for pure reads / public crank. |
+| **Owner-weight (not role)** | `set_guardian`, `freeze` / `unfreeze`, `configure_guardian_quorum`, `upgrade`, `stage_upgrade`, `veto_upgrade`, `execute_upgrade`, `execute_upgrade_with_hash`, `migrate_to_weighted_governance`, `migrate_to_rbac`, `migrate_storage`, `set_max_single_owner_weight_pct` | Distinct owner co-signers whose combined weight reaches threshold (`require_weighted_approvers`). Roles alone are insufficient. |
+| **Guardian-only** | `freeze`, `freeze_asset`, `freeze_proposal_kind`, `set_asset_outflow_pause`, `pause_asset_outflows`, `resume_asset_outflows`, `enter_recovery` | Guardian address must match; separate from RBAC roles. |
+| **Guardian-quorum** | `propose_social_recovery`, `approve_social_recovery` | Caller must be in the configured guardian set; the ownership change executes after quorum plus `SOCIAL_RECOVERY_DELAY`. |
+| **Permissionless after quorum** | `execute_social_recovery`, `release_escrow_by_deadline` | Any authenticated caller may trigger once the on-chain condition is met. |
+| **Ungated (read-only)** | `get_*` views, `is_owner`, `has_approved`, `has_role`, `get_roles`, `get_role_members`, `get_role_version`, `simulate_proposal`, `simulate_batch_proposal`, `disburse_recurring` (public crank) | No role or owner check for pure reads / public crank; simulations still require authentication and validate the same gates as their create entrypoints. |
 
 ```text
                  ┌──────────────────────────────┐
@@ -432,6 +591,27 @@ Grant and revoke flow through governance: `ProposalKind::GrantRole(Address, Role
 ```
 
 `Viewer` is reserved for read-oriented assignments and UI affordances; it does not by itself unlock create/approve/execute. Holding `Viewer` alone never substitutes for the gates above.
+
+### Staged upgrades and veto window
+
+`upgrade` remains the immediate owner-weight escape hatch. `stage_upgrade`, `veto_upgrade`, and `execute_upgrade` add a deliberate path for planned WASM changes:
+
+1. `stage_upgrade(approvers, new_wasm_hash)` repeats the owner-weight gate and records `PendingUpgrade` in the shared instance entry. `execute_after` is the staging timestamp plus the configured `TLOCK` delay; a delay of `0` makes the upgrade immediately executable.
+2. `get_pending_upgrade()` exposes the staged hash, `staged_at`, `execute_after`, and first co-signer without authorization. The staged hash cannot be changed; a second stage returns `UpgradeAlreadyStaged` while one is pending.
+3. `veto_upgrade(approvers)` also requires owner weight. It removes `UPGSTG`, emits `upg_veto`, and makes every later execution fail with `NoPendingUpgrade`. A veto remains available after the delay but before the upgrade lands.
+4. `execute_upgrade(approvers)` re-checks owner weight, refuses early execution with `TimeLockActive`, applies the staged hash, clears `UPGSTG`, and emits `upgraded`. `execute_upgrade_with_hash` additionally rejects a caller-supplied hash that differs from the staged one.
+
+All mutations call `bump_instance`, so the pending record and the shared instance TTL are extended on stage, veto, and execute. Missing `UPGSTG` reads as no pending upgrade, which is why `migrate_storage(approvers, 4, 5)` needs no backfill.
+
+### Atomic multi-action batches
+
+`create_batch_proposal(proposer, actions, description, deadline, category)` stores one `ProposalKind::Batch(Vec<ProposalKind>)` record that executes its actions **in order within a single transaction**. If any action fails, the whole invocation reverts: no earlier transfer, governance mutation, approval counter, or spent-tracker write survives.
+
+- `actions` must contain 1–`MAX_BATCH_ACTIONS` (50) entries; `EmptyBatch` and `TooManyBatchActions` are typed errors.
+- Nested `ProposalKind::Batch` entries are rejected at creation and execution with `InvalidBatchAction`.
+- Every action uses the same proposer, owner/spending-limit, deadline, description, role, asset-freeze, and proposal-kind-freeze checks as its standalone entrypoint. The outer batch is tagged `Governance` for freeze checks, and each inner action is re-checked against its own kind at execution.
+- `simulate_batch_proposal` returns `ProposalSimulation` with `transfer_count` (the number of individual token transfers, excluding governance actions) and `emitted_events: 2`; it writes no state and emits no events.
+- Creation emits the usual `created` event plus `btch_crt` (`BatchProposalCreatedEvent`), and execution emits the usual `executed` event plus `btch_exec` (`BatchProposalExecutedEvent`). Batch events are compact metadata only: token movements still come from the underlying `transfer` events, so `executed` and `rpay` remain the only spend-aggregate inputs.
 
 ### Migration (`migrate_to_rbac`)
 
@@ -671,6 +851,14 @@ pub struct RecurringPayment {
 }
 ```
 
+Recurring caps may be increased through governance with
+`create_recurring_top_up_proposal` or `create_recurring_cap_proposal`.
+Top-ups increase `total_cap`; if a schedule is uncapped (`total_cap = 0`),
+the top-up establishes a finite cap at `total_disbursed + top_up_amount`.
+Cap changes must not reduce the cap below `total_disbursed`. The read views
+`get_recurring_remaining_balance` and `get_recurring_remaining` return the
+capped balance remaining, or `i128::MAX` for an uncapped schedule.
+
 #### Status Lifecycle (`RecurringStatus`)
 - **Active**: The schedule is live and eligible for disbursement once temporal constraints (intervals/cliffs) are met.
 - **Paused**: Temporarily paused by a governance proposal; no disbursements can be made.
@@ -795,8 +983,12 @@ The contract address plus one topic string together uniquely identify a stream o
 | `("approved",)` | `ProposalApprovedEvent { id, approver, approvals, threshold, weight, cumulative_weight }` | Approval bar update |
 | `("revoked",)`  | `ProposalRevokedEvent { id, approver, approvals, weight, cumulative_weight }`             | Approval bar update |
 | `("executed",)` | `ProposalExecutedEvent { id, executor }`                        | Execution history   |
+| `("delegadd",)` | `DelegationCreatedEvent { delegator, delegate, weight, expiry, total_delegated_weight, cap, version }` | Delegation feed |
+| `("delegren",)` | `DelegationRenewedEvent { delegator, delegate, old_expiry, new_expiry, version }` | Delegation renewals |
+| `("delegrev",)` | `DelegationRevokedEvent { delegator, delegate, weight, version }` | Delegation revocations |
+| `("asset_outflow_pause",)` | `AssetOutflowPauseChangedEvent { token, paused, guardian, version }` | Per-asset outflow pauses |
 
-These four cover the core approve/execute lifecycle; the contract emits 22 distinct event types in total (governance, recurring payments, RBAC, and guardian/emergency actions included). See [§13.4 — Event Type Mapping](#134-event-type-to-storage-mapping) for the full list and [ANALYTICS_API.md](ANALYTICS_API.md#event-payload-schemas) for field-by-field schemas.
+These four cover the core approve/execute lifecycle; the contract emits 30 distinct event types in total (governance, delegation, recurring payments, RBAC, guardian/emergency actions, and atomic batches included). See [§13.4 — Event Type Mapping](#134-event-type-to-storage-mapping) for the full list and [ANALYTICS_API.md](ANALYTICS_API.md#event-payload-schemas) for field-by-field schemas.
 
 ### Event Schema Versioning
 
@@ -1153,7 +1345,7 @@ Together, these mean the indexer can safely re-run any range of ledgers — afte
 
 ### 13.4 Event Type to Storage Mapping
 
-Every event the contract emits carries a topic symbol (§7) that the indexer uses to select which decoder and which downstream table(s) to update. The table below covers all 22 event types the contract can emit — see [ANALYTICS_API.md](ANALYTICS_API.md#event-payload-schemas) for each event's field-by-field schema, and [CONTRACT_API.md — Event Payloads](CONTRACT_API.md#event-payloads) for the subset also documented at the contract-API level.
+Every event the contract emits carries a topic symbol (§7) that the indexer uses to select which decoder and which downstream table(s) to update. The table below covers all 30 event types the contract can emit — see [ANALYTICS_API.md](ANALYTICS_API.md#event-payload-schemas) for each event's field-by-field schema, and [CONTRACT_API.md — Event Payloads](CONTRACT_API.md#event-payloads) for the subset also documented at the contract-API level.
 
 | Topic | Event struct (`contracts/accord/src/lib.rs`) | Updates |
 | --- | --- | --- |
@@ -1176,10 +1368,21 @@ Every event the contract emits carries a topic symbol (§7) that the indexer use
 | `r_resum` | `RecurringPaymentResumedEvent` | `recurring_schedules` (status), `events` |
 | `r_mod` | `RecurringPaymentModifiedEvent` | `recurring_schedules` (schedule fields), `events` |
 | `r_cncl` | `RecurringPaymentCancelledEvent` | `recurring_schedules` (status), `events` |
+| `delegadd` | `DelegationCreatedEvent` | `events` |
+| `delegren` | `DelegationRenewedEvent` | `events` |
+| `delegrev` | `DelegationRevokedEvent` | `events` |
+| `asset_outflow_pause` | `AssetOutflowPauseChangedEvent` | `events` |
 | `guard_set` | `GuardianSetEvent` | `events` |
 | `frozen` | `FrozenEvent` | `events` |
 | `unfrozen` | `UnfrozenEvent` | `events` |
+| `upg_stg` | `UpgradeStagedEvent` | `events` |
+| `upg_veto` | `UpgradeVetoedEvent` | `events` |
 | `upgraded` | `UpgradeExecutedEvent` | `events` |
+| `btch_crt` | `BatchProposalCreatedEvent` | `events` (batch metadata) |
+| `btch_exec` | `BatchProposalExecutedEvent` | `events` (batch metadata) |
+| `comment` | `ProposalCommentAddedEvent` | `events` (on-chain proposal comment log) |
+| `discref` | `ProposalDiscussionReferenceSetEvent` | `events` (proposal discussion link state) |
+| `disc_clr` | `ProposalDiscussionReferenceClearedEvent` | `events` (proposal discussion link cleared) |
 
 Only `executed` and `rpay` move real tokens, so only those two feed the spend and treasury-flow aggregates — the same rule the frontend already applies client-side (`filterExecutedTransfers` in `frontend/src/lib/analytics.ts`). Every other event type is still indexed into `events` (and, where it changes proposal or schedule state, into the corresponding materialized table) because `GET /proposals/:id`'s `timeline` and `GET /proposals/:id`'s audit trail need the full history, not just the transfers.
 
