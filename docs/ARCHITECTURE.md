@@ -132,6 +132,7 @@ Each key is a separate `LedgerEntry` with its own independently tracked TTL.
 | `("SOFT", id, owner)` | `u32`              | Per-owner soft-approval participation weight; never approval/quorum weight | 518,400 / 17,280 | ~0.052 XLM |
 | `("PCOMM", id)`       | `Vec<ProposalComment>` | Bounded proposal comments (up to 50 entries, 500 text bytes each) | 518,400 / 17,280 | ~0.052 XLM |
 | `("PDISC", id)`       | `DiscussionReference` | Optional off-chain discussion URI and integrity hash | 518,400 / 17,280 | ~0.052 XLM |
+| `("SANCH", id)`       | `StreamRateAnchor` | Continuous-stream rate-change anchor preserving accrued balance | 518,400 / 17,280 | ~0.052 XLM |
 | `("PAMD", id)`        | `Vec<ProposalAmendment>` | Append-only proposal amendment snapshots (capped at 50) | 518,400 / 17,280 | ~0.052 XLM |
 
 ### Proposal Struct Fields
@@ -285,7 +286,8 @@ The contract records an explicit **storage-schema version** in instance storage 
 | `6` | `initialize`, `migrate_storage` | Recursive `ProposalKind::Batch(Vec<ProposalKind>)` stored inside `("PROP", id)`; no new top-level storage key. |
 | `7` | `initialize`, `migrate_storage`, `migrate_to_v7` | Proposal comments (`("PCOMM", id)`) and optional discussion references (`("PDISC", id)`). Missing keys read as empty/none, so no backfill is needed. |
 | `8` | `initialize`, `migrate_storage`, `migrate_to_v8` | Proposal amendment history (`("PAMD", id)`) containing append-only snapshots. Missing keys read as an empty list, so no backfill is needed. |
-| `9` (current) | `initialize`, `migrate_storage`, `migrate_to_v9` | Recurring-payment cap/top-up fields in `ModifyRecurringParams` and `RecurringPaymentModifiedEvent`; existing schedule records need no backfill. |
+| `9` | `initialize`, `migrate_storage`, `migrate_to_v9` | Recurring-payment cap/top-up fields in `ModifyRecurringParams` and `RecurringPaymentModifiedEvent`; existing schedule records need no backfill. |
+| `10` (current) | `initialize`, `migrate_storage`, `migrate_to_v10` | Continuous-stream rate anchors (`("SANCH", id)`) preserving accrued balances across governed rate changes. Missing anchors use the original schedule formula. |
 
 **Upgrade path between versions:**
 
@@ -299,6 +301,7 @@ The contract records an explicit **storage-schema version** in instance storage 
 - **`6` → `7`:** run `migrate_storage(approvers, 6, 7)` or the compatibility entrypoint `migrate_to_v7(approvers)`. No backfill is needed: absent comment and discussion keys read as an empty list and `None`, respectively; the migration stamps `STOVER = 7`.
 - **`7` → `8`:** run `migrate_storage(approvers, 7, 8)` or the compatibility entrypoint `migrate_to_v8(approvers)`. No backfill is needed: an absent `("PAMD", id)` key reads as an empty amendment history; the migration stamps `STOVER = 8`.
 - **`8` → `9`:** run `migrate_storage(approvers, 8, 9)` or `migrate_to_v9(approvers)`. No backfill is needed: existing recurring schedules retain their current `total_cap` and `total_disbursed`; the migration stamps `STOVER = 9`.
+- **`9` → `10`:** run `migrate_storage(approvers, 9, 10)` or `migrate_to_v10(approvers)`. No backfill is needed: streams without `("SANCH", id)` retain the original accrued formula; the migration stamps `STOVER = 10`.
 
 Because the version key lives in the shared instance entry, it is bumped by the same threshold-and-bump policy as every other instance key (see [Bump-on-Access Strategy and Configuration](#bump-on-access-strategy-and-configuration)).
 

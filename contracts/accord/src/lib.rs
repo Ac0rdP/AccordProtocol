@@ -115,6 +115,15 @@ pub struct CreateRecurringParams {
     pub kind: RecurringKind,
 }
 
+/// Persisted anchor for continuous-stream piecewise accrual.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct StreamRateAnchor {
+    pub changed_at: u64,
+    pub accrued_before_change: i128,
+    pub rate_after_change: i128,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub enum EscrowReleaseMode {
@@ -560,6 +569,7 @@ pub struct ModifyRecurringParams {
     pub new_end_time: Option<u64>,
     pub new_total_cap: Option<i128>,
     pub top_up_amount: Option<i128>,
+    pub new_stream_rate: Option<i128>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1522,6 +1532,9 @@ pub struct RecurringPaymentModifiedEvent {
     pub new_total_cap: i128,
     pub top_up_amount: i128,
     pub remaining_after: i128,
+    pub previous_stream_rate: i128,
+    pub new_stream_rate: i128,
+    pub accrued_before_change: i128,
     /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
     pub version: u32,
 }
@@ -1923,6 +1936,12 @@ pub enum ContractError {
     RecurringCapArithmeticOverflow = 143,
     /// A recurring cap/top-up proposal changes no limit.
     RecurringTopUpNoChanges = 144,
+    /// Stream rate must be positive.
+    InvalidStreamRate = 145,
+    /// Stream top-up or rate change must target a continuous stream.
+    StreamScheduleRequired = 146,
+    /// A stream rate proposal changes no rate.
+    StreamRateUnchanged = 147,
 }
 
 // ─── Storage Keys ────────────────────────────────────────────────────────────
@@ -2164,7 +2183,8 @@ pub const DEFAULT_OWNER_ROLES: [Role; 3] = [Role::Proposer, Role::Approver, Role
 /// Version 7 adds proposal comments and discussion references.
 /// Version 8 adds append-only proposal amendment history.
 /// Version 9 adds recurring-payment cap/top-up modification parameters.
-const STORAGE_SCHEMA_VERSION: u32 = 9;
+/// Version 10 adds stream-rate anchor storage for piecewise continuous accrual.
+const STORAGE_SCHEMA_VERSION: u32 = 10;
 
 /// Every storage layout this contract can read or migrate to. `0` is the
 /// pre-versioning legacy layout, `1` added weighted governance/RBAC, `2` added
@@ -2174,7 +2194,7 @@ const STORAGE_SCHEMA_VERSION: u32 = 9;
 /// added atomic multi-action batch proposals, and `7` added proposal comments
 /// and discussion references. A version outside this list is unknown and must
 /// be refused.
-pub const SUPPORTED_STORAGE_VERSIONS: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+pub const SUPPORTED_STORAGE_VERSIONS: [u32; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 /// Minimum delay between a `RotateOwner` proposal reaching quorum and its
 /// activation. Gives the existing owner key time to object before handoff.
@@ -2204,7 +2224,8 @@ const MAX_GUARDIANS: u32 = 10;
 ///   4 — adds proposal-comment and discussion-reference events.
 ///   5 — adds proposal amendment events.
 ///   6 — adds recurring cap/top-up fields to modification events.
-pub const EVENT_SCHEMA_VERSION: u32 = 6;
+///   7 — adds continuous-stream rate-change and preserved-accrual fields.
+pub const EVENT_SCHEMA_VERSION: u32 = 7;
 
 fn max_single_owner_weight_pct_key() -> Symbol {
     symbol_short!("MAXOWNP")
@@ -2426,6 +2447,29 @@ fn recur_next_id_key() -> Symbol {
 
 fn active_recur_count_key() -> Symbol {
     symbol_short!("ACTREC")
+}
+
+fn stream_anchor_key(id: u64) -> (Symbol, u64) {
+    (symbol_short!("SANCH"), id)
+}
+
+fn read_stream_anchor(env: &Env, id: u64) -> Option<StreamRateAnchor> {
+    let key = stream_anchor_key(id);
+    if let Some(anchor) =
+        env.storage().persistent().get::<_, StreamRateAnchor>(&key)
+    {
+        bump_persistent(env, &key);
+        Some(anchor)
+    } else {
+        None
+    }
+}
+
+fn write_stream_anchor(env: &Env, id: u64, anchor: &StreamRateAnchor) {
+    let key = stream_anchor_key(id);
+    env.storage().persistent().set(&key, anchor);
+    bump_persistent(env, &key);
+    bump_instance(env);
 }
 
 fn read_recurring_payment(env: &Env, id: u64) -> Result<RecurringPayment, ContractError> {
@@ -4085,7 +4129,11 @@ fn write_spend_policy(env: &Env, policy: &SpendPolicy) {
     bump_persistent(env, &key);
 }
 
-fn continuous_stream_accrued(schedule: &RecurringPayment, now: u64) -> Result<i128, ContractError> {
+fn continuous_stream_accrued(
+    env: &Env,
+    schedule: &RecurringPayment,
+    now: u64,
+) -> Result<i128, ContractError> {
     let cliff_time = if schedule.cliff_time > 0 {
         schedule.cliff_time
     } else {
@@ -4096,6 +4144,23 @@ fn continuous_stream_accrued(schedule: &RecurringPayment, now: u64) -> Result<i1
     }
     if schedule.end_time <= schedule.start_time {
         return Err(ContractError::InvalidSchedule);
+    }
+
+    if let Some(anchor) = read_stream_anchor(env, schedule.id) {
+        if now <= anchor.changed_at {
+            return Ok(anchor.accrued_before_change);
+        }
+        let effective_now = now.min(schedule.end_time);
+        let elapsed = i128::try_from(effective_now.saturating_sub(anchor.changed_at))
+            .map_err(|_| ContractError::ArithmeticError)?;
+        let after = elapsed
+            .checked_mul(anchor.rate_after_change)
+            .and_then(|n| anchor.accrued_before_change.checked_add(n))
+            .ok_or(ContractError::ArithmeticError)?;
+        if schedule.total_cap > 0 {
+            return Ok(after.min(schedule.total_cap));
+        }
+        return Ok(after);
     }
 
     let end = now.min(schedule.end_time);
@@ -6007,7 +6072,7 @@ impl AccordContract {
         if now < schedule.start_time || (schedule.cliff_time > 0 && now < schedule.cliff_time) {
             return Err(ContractError::RecurringIntervalNotElapsed);
         }
-        let accrued = continuous_stream_accrued(&schedule, now)?;
+        let accrued = continuous_stream_accrued(&env, &schedule, now)?;
         if accrued <= schedule.total_disbursed {
             return Err(ContractError::RecurringPaymentComplete);
         }
@@ -7141,6 +7206,14 @@ impl AccordContract {
     ) -> Result<(), ContractError> {
         let current = read_storage_version(&env);
         Self::migrate_storage(env, approvers, current, 9)
+    }
+
+    pub fn migrate_to_v10(
+        env: Env,
+        approvers: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        let current = read_storage_version(&env);
+        Self::migrate_storage(env, approvers, current, 10)
     }
 
     /// Compatibility alias for deployments that used the earlier migration
@@ -8419,6 +8492,8 @@ impl AccordContract {
                 let previous_interval = schedule.interval_secs;
                 let previous_end_time = schedule.end_time;
                 let previous_total_cap = schedule.total_cap;
+                let previous_stream_rate = schedule.amount;
+                let mut accrued_before_change = 0_i128;
 
                 if let Some(amt) = params.new_amount {
                     if amt < MIN_AMOUNT {
@@ -8446,6 +8521,30 @@ impl AccordContract {
                 )?;
                 schedule.total_cap = new_cap;
                 let remaining_after = recurring_remaining(&schedule);
+                if let Some(new_rate) = params.new_stream_rate {
+                    if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+                        return Err(ContractError::StreamScheduleRequired);
+                    }
+                    if new_rate < MIN_AMOUNT {
+                        return Err(ContractError::InvalidStreamRate);
+                    }
+                    if new_rate == schedule.amount {
+                        return Err(ContractError::StreamRateUnchanged);
+                    }
+                    let now = env.ledger().timestamp();
+                    accrued_before_change =
+                        continuous_stream_accrued(&env, &schedule, now)?;
+                    schedule.amount = new_rate;
+                    write_stream_anchor(
+                        &env,
+                        schedule.id,
+                        &StreamRateAnchor {
+                            changed_at: now,
+                            accrued_before_change,
+                            rate_after_change: new_rate,
+                        },
+                    );
+                }
 
                 write_recurring_payment(&env, &schedule);
 
@@ -8464,6 +8563,9 @@ impl AccordContract {
                         new_total_cap: schedule.total_cap,
                         top_up_amount,
                         remaining_after,
+                        previous_stream_rate,
+                        new_stream_rate: schedule.amount,
+                        accrued_before_change,
                     },
                 );
             }
@@ -9678,6 +9780,7 @@ impl AccordContract {
             new_end_time: None,
             new_total_cap: None,
             top_up_amount: Some(top_up_amount),
+            new_stream_rate: None,
         });
         let proposal = Proposal {
             id,
@@ -9744,6 +9847,7 @@ impl AccordContract {
             new_end_time: None,
             new_total_cap: Some(new_total_cap),
             top_up_amount: None,
+            new_stream_rate: None,
         });
         let proposal = Proposal {
             id,
@@ -9817,6 +9921,139 @@ impl AccordContract {
         )
     }
 
+    /// Creates governance to top up a continuous stream.
+    pub fn create_stream_top_up(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+            return Err(ContractError::StreamScheduleRequired);
+        }
+        Self::create_recurring_top_up_proposal(
+            env,
+            proposer,
+            schedule_id,
+            top_up_amount,
+            description,
+            deadline,
+        )
+    }
+
+    /// Creates governance to change a continuous stream's per-second rate.
+    pub fn create_stream_rate_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_stream_rate: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        if new_stream_rate < MIN_AMOUNT {
+            return Err(ContractError::InvalidStreamRate);
+        }
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+            return Err(ContractError::StreamScheduleRequired);
+        }
+        let status = derive_recurring_status(&env, &schedule);
+        if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+            return Err(ContractError::ScheduleTerminal);
+        }
+        if new_stream_rate == schedule.amount {
+            return Err(ContractError::StreamRateUnchanged);
+        }
+        validate_description(&description)?;
+        validate_deadline(&env, deadline)?;
+        let threshold = read_threshold(&env)?;
+        let id = read_next_id(&env);
+        let p_kind = ProposalKind::ModifyRecurringPayment(ModifyRecurringParams {
+            schedule_id,
+            new_amount: None,
+            new_interval_secs: None,
+            new_end_time: None,
+            new_total_cap: None,
+            top_up_amount: None,
+            new_stream_rate: Some(new_stream_rate),
+        });
+        let proposal = Proposal {
+            id,
+            proposer: proposer.clone(),
+            description,
+            deadline,
+            approvals: 0,
+            approval_weight: 0,
+            status: ProposalStatus::Pending,
+            kind: p_kind,
+            ready_at: 0,
+            quorum_weight: threshold,
+            category: ProposalCategory::Ops,
+            attachment_hash: None,
+        };
+        write_proposal(&env, &proposal);
+        register_active_proposal(&env, id)?;
+        let next_id = id.checked_add(1).ok_or(ContractError::ArithmeticError)?;
+        write_next_id(&env, next_id);
+        env.events().publish(
+            (symbol_short!("created"),),
+            ProposalCreatedEvent {
+                version: EVENT_SCHEMA_VERSION,
+                id,
+                proposer,
+                threshold,
+                category: ProposalCategory::Ops,
+                transfers: Vec::new(&env),
+                quorum_weight: threshold,
+                total_weight_at_creation: read_total_weight(&env),
+                attachment_hash: None,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn create_stream_top_up_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_stream_top_up(
+            env,
+            proposer,
+            schedule_id,
+            top_up_amount,
+            description,
+            deadline,
+        )
+    }
+
+    pub fn create_stream_rate_change(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_stream_rate: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_stream_rate_proposal(
+            env,
+            proposer,
+            schedule_id,
+            new_stream_rate,
+            description,
+            deadline,
+        )
+    }
+
     pub fn create_recurring_cap_change(
         env: Env,
         proposer: Address,
@@ -9884,6 +10121,7 @@ impl AccordContract {
             new_end_time,
             new_total_cap: None,
             top_up_amount: None,
+            new_stream_rate: None,
         });
 
         let proposal = Proposal {
@@ -10120,6 +10358,24 @@ impl AccordContract {
         schedule_id: u64,
     ) -> Result<i128, ContractError> {
         Self::get_recurring_remaining_balance(env, schedule_id)
+    }
+
+    pub fn get_stream_accrued(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        continuous_stream_accrued(&env, &schedule, env.ledger().timestamp())
+    }
+
+    pub fn get_stream_claimable(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        let accrued =
+            continuous_stream_accrued(&env, &schedule, env.ledger().timestamp())?;
+        Ok(accrued.saturating_sub(schedule.total_disbursed).max(0))
     }
 
     /// Returns the ledger timestamp of the next eligible disbursement for a schedule.
@@ -13129,6 +13385,32 @@ fn execute_proposal_kind(
             )?;
             schedule.total_cap = new_cap;
             let remaining_after = recurring_remaining(&schedule);
+            let previous_stream_rate = schedule.amount;
+            let mut accrued_before_change = 0_i128;
+            if let Some(new_rate) = params.new_stream_rate {
+                if !matches!(schedule.kind, RecurringKind::ContinuousStream) {
+                    return Err(ContractError::StreamScheduleRequired);
+                }
+                if new_rate < MIN_AMOUNT {
+                    return Err(ContractError::InvalidStreamRate);
+                }
+                if new_rate == schedule.amount {
+                    return Err(ContractError::StreamRateUnchanged);
+                }
+                let now = env.ledger().timestamp();
+                accrued_before_change =
+                    continuous_stream_accrued(&env, &schedule, now)?;
+                schedule.amount = new_rate;
+                write_stream_anchor(
+                    &env,
+                    schedule.id,
+                    &StreamRateAnchor {
+                        changed_at: now,
+                        accrued_before_change,
+                        rate_after_change: new_rate,
+                    },
+                );
+            }
 
             write_recurring_payment(&env, &schedule);
 
@@ -13147,6 +13429,9 @@ fn execute_proposal_kind(
                     new_total_cap: schedule.total_cap,
                     top_up_amount,
                     remaining_after,
+                    previous_stream_rate,
+                    new_stream_rate: schedule.amount,
+                    accrued_before_change,
                 },
             );
         }

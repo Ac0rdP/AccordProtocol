@@ -11753,6 +11753,111 @@ fn create_test_stream(
 }
 
 #[test]
+fn continuous_stream_rate_change_preserves_accrued_balance() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        NOW,
+        1_000,
+    );
+
+    set_timestamp(&env, NOW + 2);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 6);
+
+    set_timestamp(&env, NOW + 3);
+    let rate_id = client.create_stream_rate_proposal(
+        &owner_a,
+        &schedule_id,
+        &5_i128,
+        &str(&env, "raise stream rate"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &rate_id);
+    client.approve(&owner_b, &rate_id);
+    client.execute(&owner_c, &rate_id);
+
+    set_timestamp(&env, NOW + 5);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 19);
+    assert_eq!(client.get_stream_accrued(&schedule_id), 19);
+    assert_eq!(client.get_stream_claimable(&schedule_id), 0);
+}
+
+#[test]
+fn continuous_stream_top_up_requires_continuous_kind() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let transfer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "not a stream"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_create_stream_top_up(
+            &owner_a,
+            &transfer_id,
+            &100_i128,
+            &str(&env, "invalid stream top up"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::RecurringPaymentNotFound))
+    );
+}
+
+#[test]
+fn continuous_stream_rate_change_rejects_invalid_and_unchanged_rates() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        NOW,
+        1_000,
+    );
+    assert_eq!(
+        client.try_create_stream_rate_proposal(
+            &owner_a,
+            &schedule_id,
+            &0_i128,
+            &str(&env, "zero stream rate"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::InvalidStreamRate))
+    );
+    assert_eq!(
+        client.try_create_stream_rate_proposal(
+            &owner_a,
+            &schedule_id,
+            &3_i128,
+            &str(&env, "unchanged stream rate"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::StreamRateUnchanged))
+    );
+}
+
+#[test]
 fn continuous_stream_accrues_per_second_and_supports_partial_claims() {
     let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
     let recipient = Address::generate(&env);
@@ -12070,7 +12175,7 @@ fn permissionless_sweep_skips_live_proposals_and_is_idempotent_while_frozen() {
 fn storage_migration_registry_lists_supported_versions() {
     let (_, client, _, _, _, _, _) = setup(2);
     let supported = client.get_supported_storage_versions();
-    assert_eq!(supported.len(), 10);
+    assert_eq!(supported.len(), 11);
     assert!(supported.contains(0));
     assert!(supported.contains(3));
     assert!(supported.contains(4));
@@ -12079,6 +12184,7 @@ fn storage_migration_registry_lists_supported_versions() {
     assert!(supported.contains(7));
     assert!(supported.contains(8));
     assert!(supported.contains(9));
+    assert!(supported.contains(10));
     assert!(supported.contains(STORAGE_SCHEMA_VERSION));
     assert!(client.is_storage_version_supported(&STORAGE_SCHEMA_VERSION));
     assert!(!client.is_storage_version_supported(&99));
@@ -12871,7 +12977,7 @@ fn test_treasury_zero_limit_blocks_outflows() {
 }
 
 #[test]
-fn test_storage_version_9_and_migrate_storage_versions() {
+fn test_storage_version_10_and_migrate_storage_versions() {
     let (env, client, owner_a, owner_b, _, _, _) = setup(2);
 
     assert_eq!(client.get_storage_version(), STORAGE_SCHEMA_VERSION);
@@ -12880,7 +12986,7 @@ fn test_storage_version_9_and_migrate_storage_versions() {
     approvers.push_back(owner_a.clone());
     approvers.push_back(owner_b.clone());
     assert_eq!(
-        client.try_migrate_storage(&approvers, &9, &9),
+        client.try_migrate_storage(&approvers, &10, &10),
         Err(Ok(ContractError::AlreadyMigrated))
     );
 
@@ -12922,6 +13028,12 @@ fn test_storage_version_9_and_migrate_storage_versions() {
     assert_eq!(client.get_storage_version(), 9);
     assert_eq!(
         client.try_migrate_to_v9(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    client.migrate_to_v10(&approvers);
+    assert_eq!(client.get_storage_version(), 10);
+    assert_eq!(
+        client.try_migrate_to_v10(&approvers),
         Err(Ok(ContractError::AlreadyMigrated))
     );
 }
