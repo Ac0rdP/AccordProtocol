@@ -2,6 +2,7 @@ import { useState } from "react";
 import { downloadCsv } from "../lib/analytics";
 import {
   allocateDeposit,
+  assignProposalSpending,
   displayUnits,
   parseFunds,
   previewTransfer,
@@ -9,6 +10,7 @@ import {
   statement,
   timeline,
   type DepositReference,
+  type ExecutedProposalPayment,
   type Fund,
 } from "../lib/restrictedFunds";
 
@@ -19,6 +21,7 @@ const sample: Fund[] = [
     token: "USDC",
     purpose: "Training grants",
     start: "2026-01-01",
+    end: "2026-03-31",
     conditions: ["Receipt", "Attendance sheet"],
     activity: [
       {
@@ -196,6 +199,78 @@ export function RestrictedFunds() {
         )}
       </div>
       {operationError && <p role="alert">{operationError}</p>}
+      <div className="space-y-3 rounded-lg border border-zinc-800 p-4">
+        <h4 className="font-semibold">Assign executed proposal spending</h4>
+        <p className="text-zinc-400">
+          Executed payments are attached to the selected fund. Payments outside
+          its restriction period stay visible and are flagged.
+        </p>
+        <form
+          className="flex flex-wrap items-end gap-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const data = new FormData(event.currentTarget);
+            const proposal: ExecutedProposalPayment = {
+              proposalId: `synthetic-proposal-${operationSequence}`,
+              status: "executed",
+              treasury: fund.treasury,
+              token: fund.token,
+              date: String(data.get("proposalDate")),
+              amount: String(data.get("proposalAmount")),
+              source: `https://example.org/proposals/${operationSequence}`,
+              evidence: {},
+            };
+            try {
+              const nextFund = assignProposalSpending(fund, proposal);
+              updateFunds(
+                funds.map((item) =>
+                  item.id === nextFund.id ? nextFund : item,
+                ),
+              );
+              setOperationSequence((value) => value + 1);
+              setOperationError("");
+            } catch (err) {
+              setOperationError((err as Error).message);
+            }
+          }}
+        >
+          <label>
+            Fund
+            <select
+              className={field}
+              value={fund.id}
+              onChange={(event) => setSelected(event.target.value)}
+            >
+              {funds.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.purpose} ({item.token})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Proposal payment ({fund.token})
+            <input
+              className={field}
+              name="proposalAmount"
+              inputMode="decimal"
+              defaultValue="50"
+              required
+            />
+          </label>
+          <label>
+            Execution date
+            <input
+              className={field}
+              name="proposalDate"
+              type="date"
+              defaultValue={asOf}
+              required
+            />
+          </label>
+          <button className={button}>Assign spending</button>
+        </form>
+      </div>
       <details>
         <summary className="cursor-pointer text-emerald-400">
           Edit funds and evidence requirements

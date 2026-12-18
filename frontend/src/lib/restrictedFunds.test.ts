@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import {
   allocateDeposit,
+  assignProposalSpending,
   displayUnits,
   parseFunds,
   previewTransfer,
@@ -96,6 +97,34 @@ test("rejects deposit splits across tokens or treasuries", () => {
     allocateDeposit([fund, { ...target, treasury: "other" }], deposit, [
       { fundId: "B", amount: "1" },
     ]),
+  ).toThrow(/treasury and token/);
+});
+
+test("assigns executed proposal payments and flags dates outside a fund period", () => {
+  const payment = {
+    proposalId: "proposal-42",
+    status: "executed" as const,
+    treasury: fund.treasury,
+    token: fund.token,
+    date: feb,
+    amount: "2.5",
+    source,
+    evidence: { Receipt: "receipt-42" },
+  };
+  const assigned = assignProposalSpending(
+    { ...fund, end: jan, activity: [] },
+    payment,
+  );
+  expect(timeline(assigned)[0]).toMatchObject({
+    id: payment.proposalId,
+    kind: "payment",
+    outsidePeriod: true,
+  });
+  expect(() =>
+    assignProposalSpending({ ...fund, token: "XLM" }, payment),
+  ).toThrow(/treasury and token/);
+  expect(() =>
+    assignProposalSpending({ ...fund, treasury: "other" }, payment),
   ).toThrow(/treasury and token/);
 });
 

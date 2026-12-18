@@ -15,6 +15,13 @@ test("allocates a synthetic deposit across the selected same-token funds", () =>
   expect(screen.getByText("100 USDC")).toBeTruthy();
 });
 
+test("assigns executed spending and displays the out-of-period warning", () => {
+  render(<RestrictedFunds />);
+  fireEvent.click(screen.getByText("Assign spending"));
+  expect(screen.getByText("synthetic-proposal-1")).toBeTruthy();
+  expect(screen.getByText("Outside fund period")).toBeTruthy();
+});
+
 test("reviews documentation, exports a single fund and previews both sides", () => {
   render(<RestrictedFunds />);
   expect(screen.getByText(/Missing evidence/).textContent).toContain(

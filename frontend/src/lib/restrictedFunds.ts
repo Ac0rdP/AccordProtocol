@@ -33,6 +33,17 @@ export type DepositReference = {
 
 export type DepositSplit = { fundId: string; amount: string };
 
+export type ExecutedProposalPayment = {
+  proposalId: string;
+  status: "executed";
+  treasury: string;
+  token: string;
+  date: string;
+  amount: string;
+  source: string;
+  evidence: Record<string, string>;
+};
+
 function day(value: string) {
   if (
     !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
@@ -205,6 +216,46 @@ export function allocateDeposit(
     const record = additions.get(fund.id);
     return record ? { ...fund, activity: [...fund.activity, record] } : fund;
   });
+}
+
+export function assignProposalSpending(
+  fund: Fund,
+  proposal: ExecutedProposalPayment,
+): Fund {
+  if (proposal.status !== "executed")
+    throw new Error("Only executed proposals can be assigned.");
+  if (proposal.treasury !== fund.treasury || proposal.token !== fund.token)
+    throw new Error("Proposal must match the fund treasury and token.");
+  required(proposal.proposalId);
+  required(proposal.source);
+  day(proposal.date);
+  units(proposal.amount);
+  if (new URL(proposal.source).protocol !== "https:")
+    throw new Error("Use HTTPS source links.");
+  if (
+    !proposal.evidence ||
+    typeof proposal.evidence !== "object" ||
+    Array.isArray(proposal.evidence) ||
+    Object.values(proposal.evidence).some((value) => typeof value !== "string")
+  ) {
+    throw new Error("Provide payment evidence as a map of descriptions to references.");
+  }
+  if (fund.activity.some((record) => record.id === proposal.proposalId))
+    throw new Error("This proposal is already assigned to the fund.");
+  return {
+    ...fund,
+    activity: [
+      ...fund.activity,
+      {
+        id: proposal.proposalId,
+        kind: "payment",
+        date: proposal.date,
+        amount: proposal.amount,
+        source: proposal.source,
+        evidence: proposal.evidence,
+      },
+    ],
+  };
 }
 
 export function statement(fund: Fund, start: string, end: string) {
