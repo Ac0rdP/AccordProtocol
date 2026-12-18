@@ -61,6 +61,19 @@
 | `check_proposal_dependencies(id)`                                     | Validates if all dependencies have executed      | Execution gate check         |
 | `create_treasury_limit_proposal(proposer, token, limit, window, ...)`  | Creates per-asset treasury spend limit proposal  | Treasury policy settings     |
 | `get_asset_treasury_accounting(token)`                                | Returns per-asset treasury accounting record     | Treasury balance/limit panel |
+| `add_comment(author, proposal_id, text, reference_hash)`              | Appends an owner comment (optional 32-byte hash) | Proposal discussion panel    |
+| `get_comments(proposal_id)`                                           | Returns all comments on a proposal               | Proposal discussion panel    |
+| `get_comments_paged(proposal_id, offset, limit)`                      | Paginated comments slice (capped at 50)          | Proposal discussion panel    |
+| `get_comment_count(proposal_id)`                                      | Returns total comments on a proposal             | Proposal card / header count |
+| `set_discussion_reference(setter, proposal_id, uri, hash)`            | Links or updates an off-chain thread URI + hash  | Proposal discussion link     |
+| `get_discussion_reference(proposal_id)`                               | Returns linked discussion reference if present   | Proposal discussion link     |
+| `clear_discussion_reference(clearer, proposal_id)`                    | Removes linked discussion reference              | Proposal discussion link     |
+| `migrate_to_v7(approvers)`                                            | Upgrades storage schema `6` → `7` (or `migrate_storage`) | Operator migration script |
+| `amend_proposal(proposer, proposal_id, transfers, description, deadline, category)` | Amends a transfer proposal before quorum | Proposal detail edit action |
+| `amend_proposal_metadata(proposer, proposal_id, description, deadline, category)` | Amends metadata while preserving the proposal kind | Proposal detail edit action |
+| `amend_proposal_recipients(proposer, proposal_id, transfers)`         | Amends recipients/amounts for a transfer proposal | Proposal detail edit action |
+| `get_proposal_amendments(proposal_id)`                                | Returns append-only amendment snapshots          | Proposal version history |
+| `migrate_to_v8(approvers)`                                            | Upgrades storage schema `7` → `8` (or `migrate_storage`) | Operator migration script |
 
 See [EVENTS.md](./EVENTS.md) for a full catalog of events emitted by the contract and parsed by the off-chain indexer.
 
@@ -117,6 +130,10 @@ Each key is a separate `LedgerEntry` with its own independently tracked TTL.
 | `("SREC", id)`        | `SocialRecoveryRequest` | Guardian-quorum recovery request      | 518,400 / 17,280                 | ~0.052 XLM                   |
 | `("ABST", id, owner)` | `u32`              | Per-owner abstention weight per proposal; participation-only and never approval weight | 518,400 / 17,280 | ~0.052 XLM |
 | `("SOFT", id, owner)` | `u32`              | Per-owner soft-approval participation weight; never approval/quorum weight | 518,400 / 17,280 | ~0.052 XLM |
+| `("PCOMM", id)`       | `Vec<ProposalComment>` | Bounded proposal comments (up to 50 entries, 500 text bytes each) | 518,400 / 17,280 | ~0.052 XLM |
+| `("PDISC", id)`       | `DiscussionReference` | Optional off-chain discussion URI and integrity hash | 518,400 / 17,280 | ~0.052 XLM |
+| `("SANCH", id)`       | `StreamRateAnchor` | Continuous-stream rate-change anchor preserving accrued balance | 518,400 / 17,280 | ~0.052 XLM |
+| `("PAMD", id)`        | `Vec<ProposalAmendment>` | Append-only proposal amendment snapshots (capped at 50) | 518,400 / 17,280 | ~0.052 XLM |
 
 ### Proposal Struct Fields
 
@@ -247,6 +264,8 @@ Accord uses two patterns:
 | `("TRWIND", token)`   | Per-asset treasury spending window seconds (`u64`)     |
 | `("TRSPENT", token)`  | Per-asset treasury spent tracker (`SpentTracker`)      |
 | `("TRTOT", token)`    | Per-asset treasury lifetime total spent (`i128`)       |
+| `("PCOMM", id)`       | Proposal comments list (`Vec<ProposalComment>`)         |
+| `("PDISC", id)`       | Proposal discussion reference (`DiscussionReference`)   |
 
 Tuples are preferred over concatenated strings because Soroban hashes the entire key structure natively — string concatenation would require heap allocation and introduces ambiguity (`"PROP1"` vs `"PRO" + "P1"` are indistinguishable as strings, but distinct as tuples). Tuple keys are zero-copy, structurally unambiguous, and compose cleanly with Soroban's type-safe storage API.
 
@@ -264,7 +283,11 @@ The contract records an explicit **storage-schema version** in instance storage 
 | `3` | `migrate_storage` | Rebuildable incoming-delegation weight index (`("DLGWT", delegate)`) supporting the incoming delegation weight cap and expiry renewal. |
 | `4` | `initialize`, `migrate_storage` | Per-asset outflow pause flags (`("OPAUSE", token)`), which reject treasury outflows for one asset while leaving governance and unrelated assets available. |
 | `5` | `initialize`, `migrate_storage` | Staged-upgrade record (`UPGSTG`) holding the pending WASM hash, staging timestamp, first co-signer, and `execute_after` derived from `TLOCK`. |
-| `6` (current) | `initialize`, `migrate_storage` | Recursive `ProposalKind::Batch(Vec<ProposalKind>)` stored inside `("PROP", id)`; no new top-level storage key. |
+| `6` | `initialize`, `migrate_storage` | Recursive `ProposalKind::Batch(Vec<ProposalKind>)` stored inside `("PROP", id)`; no new top-level storage key. |
+| `7` | `initialize`, `migrate_storage`, `migrate_to_v7` | Proposal comments (`("PCOMM", id)`) and optional discussion references (`("PDISC", id)`). Missing keys read as empty/none, so no backfill is needed. |
+| `8` | `initialize`, `migrate_storage`, `migrate_to_v8` | Proposal amendment history (`("PAMD", id)`) containing append-only snapshots. Missing keys read as an empty list, so no backfill is needed. |
+| `9` | `initialize`, `migrate_storage`, `migrate_to_v9` | Recurring-payment cap/top-up fields in `ModifyRecurringParams` and `RecurringPaymentModifiedEvent`; existing schedule records need no backfill. |
+| `10` (current) | `initialize`, `migrate_storage`, `migrate_to_v10` | Continuous-stream rate anchors (`("SANCH", id)`) preserving accrued balances across governed rate changes. Missing anchors use the original schedule formula. |
 
 **Upgrade path between versions:**
 
@@ -275,6 +298,10 @@ The contract records an explicit **storage-schema version** in instance storage 
 - **`3` → `4`:** run `migrate_storage(approvers, 3, 4)`. No backfill is needed because a missing `("OPAUSE", token)` key reads as `false`; the migration stamps `STOVER = 4`.
 - **`4` → `5`:** run `migrate_storage(approvers, 4, 5)`. No backfill is needed because a missing `UPGSTG` key already means "no staged upgrade"; the migration stamps `STOVER = 5`.
 - **`5` → `6`:** run `migrate_storage(approvers, 5, 6)`. No backfill is needed because no new storage key is introduced; the recursive batch proposal kind only affects the serialized shape of `("PROP", id)` records written after the upgrade, and the migration stamps `STOVER = 6`.
+- **`6` → `7`:** run `migrate_storage(approvers, 6, 7)` or the compatibility entrypoint `migrate_to_v7(approvers)`. No backfill is needed: absent comment and discussion keys read as an empty list and `None`, respectively; the migration stamps `STOVER = 7`.
+- **`7` → `8`:** run `migrate_storage(approvers, 7, 8)` or the compatibility entrypoint `migrate_to_v8(approvers)`. No backfill is needed: an absent `("PAMD", id)` key reads as an empty amendment history; the migration stamps `STOVER = 8`.
+- **`8` → `9`:** run `migrate_storage(approvers, 8, 9)` or `migrate_to_v9(approvers)`. No backfill is needed: existing recurring schedules retain their current `total_cap` and `total_disbursed`; the migration stamps `STOVER = 9`.
+- **`9` → `10`:** run `migrate_storage(approvers, 9, 10)` or `migrate_to_v10(approvers)`. No backfill is needed: streams without `("SANCH", id)` retain the original accrued formula; the migration stamps `STOVER = 10`.
 
 Because the version key lives in the shared instance entry, it is bumped by the same threshold-and-bump policy as every other instance key (see [Bump-on-Access Strategy and Configuration](#bump-on-access-strategy-and-configuration)).
 
@@ -824,6 +851,14 @@ pub struct RecurringPayment {
 }
 ```
 
+Recurring caps may be increased through governance with
+`create_recurring_top_up_proposal` or `create_recurring_cap_proposal`.
+Top-ups increase `total_cap`; if a schedule is uncapped (`total_cap = 0`),
+the top-up establishes a finite cap at `total_disbursed + top_up_amount`.
+Cap changes must not reduce the cap below `total_disbursed`. The read views
+`get_recurring_remaining_balance` and `get_recurring_remaining` return the
+capped balance remaining, or `i128::MAX` for an uncapped schedule.
+
 #### Status Lifecycle (`RecurringStatus`)
 - **Active**: The schedule is live and eligible for disbursement once temporal constraints (intervals/cliffs) are met.
 - **Paused**: Temporarily paused by a governance proposal; no disbursements can be made.
@@ -1345,6 +1380,9 @@ Every event the contract emits carries a topic symbol (§7) that the indexer use
 | `upgraded` | `UpgradeExecutedEvent` | `events` |
 | `btch_crt` | `BatchProposalCreatedEvent` | `events` (batch metadata) |
 | `btch_exec` | `BatchProposalExecutedEvent` | `events` (batch metadata) |
+| `comment` | `ProposalCommentAddedEvent` | `events` (on-chain proposal comment log) |
+| `discref` | `ProposalDiscussionReferenceSetEvent` | `events` (proposal discussion link state) |
+| `disc_clr` | `ProposalDiscussionReferenceClearedEvent` | `events` (proposal discussion link cleared) |
 
 Only `executed` and `rpay` move real tokens, so only those two feed the spend and treasury-flow aggregates — the same rule the frontend already applies client-side (`filterExecutedTransfers` in `frontend/src/lib/analytics.ts`). Every other event type is still indexed into `events` (and, where it changes proposal or schedule state, into the corresponding materialized table) because `GET /proposals/:id`'s `timeline` and `GET /proposals/:id`'s audit trail need the full history, not just the transfers.
 
