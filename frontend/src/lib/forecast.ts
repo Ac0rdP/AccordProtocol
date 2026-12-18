@@ -237,3 +237,47 @@ export function updateScenarioSchedule(
     ),
   };
 }
+
+export type SettlementCashEvent = {
+  id: string;
+  date: string;
+  kind: "inflow" | "outflow";
+  amount: number;
+};
+
+export type FundingGapReport = {
+  closingBalance: number;
+  worstIntradayDeficit: number;
+  deficitDates: string[];
+};
+
+export function calculateFundingGapsByDate(
+  startingBalance: number,
+  events: SettlementCashEvent[],
+): FundingGapReport {
+  const sorted = [...events].sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.kind !== b.kind) return a.kind === "outflow" ? -1 : 1;
+    return a.id.localeCompare(b.id);
+  });
+
+  let balance = startingBalance;
+  let minBalance = startingBalance;
+  const deficitDates = new Set<string>();
+
+  for (const ev of sorted) {
+    balance += ev.kind === "inflow" ? ev.amount : -ev.amount;
+    if (balance < 0) {
+      deficitDates.add(ev.date);
+    }
+    if (balance < minBalance) {
+      minBalance = balance;
+    }
+  }
+
+  return {
+    closingBalance: balance,
+    worstIntradayDeficit: minBalance < 0 ? Math.abs(minBalance) : 0,
+    deficitDates: Array.from(deficitDates),
+  };
+}
