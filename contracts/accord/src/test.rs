@@ -6,7 +6,10 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::testutils::{Address as _, Events, Ledger as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::testutils::{
+    storage::{Instance as _, Persistent as _},
+    Address as _, Events, Ledger as _, MockAuth, MockAuthInvoke,
+};
 use proptest::prelude::*;
 use soroban_sdk::{token, xdr, Address, Bytes, BytesN, Env, IntoVal, String, Vec};
 use std::format;
@@ -28,6 +31,157 @@ fn non_snapshot_env() -> Env {
     Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
         capture_snapshot_at_drop: false,
     })
+}
+
+#[test]
+fn recurring_top_up_increases_remaining_and_emits_modified_fields() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let create_id = client.create_recurring_proposal(
+        &owner_a,
+        &recipient,
+        &token_client.address,
+        &1_000_i128,
+        &3_600_u64,
+        &NOW,
+        &(NOW + 86_400),
+        &0_u64,
+        &10_000_i128,
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "top-up schedule"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+
+    let schedule_id = 1_u64;
+    assert_eq!(client.get_recurring_remaining_balance(&schedule_id), 10_000_i128);
+    let top_up_id = client.create_recurring_top_up_proposal(
+        &owner_a,
+        &schedule_id,
+        &2_500_i128,
+        &str(&env, "top up"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &top_up_id);
+    client.approve(&owner_b, &top_up_id);
+    client.execute(&owner_c, &top_up_id);
+    assert_eq!(client.get_recurring_remaining_balance(&schedule_id), 12_500_i128);
+}
+
+#[test]
+fn recurring_cap_change_rejects_reduction_and_below_disbursed() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let create_id = client.create_recurring_proposal(
+        &owner_a,
+        &recipient,
+        &token_client.address,
+        &1_000_i128,
+        &3_600_u64,
+        &NOW,
+        &(NOW + 86_400),
+        &0_u64,
+        &10_000_i128,
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "cap validation"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+    let schedule_id = 1_u64;
+    assert_eq!(
+        client.try_create_recurring_cap_proposal(
+            &owner_a,
+            &schedule_id,
+            &10_000_i128,
+            &str(&env, "same cap"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::RecurringTopUpNoChanges))
+    );
+    assert_eq!(
+        client.try_create_recurring_top_up_proposal(
+            &owner_a,
+            &schedule_id,
+            &0_i128,
+            &str(&env, "invalid top up"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::InvalidRecurringTopUp))
+    );
+}
+
+#[test]
+fn proposal_amendment_resets_partial_votes_and_records_history() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let old_recipient = Address::generate(&env);
+    let new_recipient = Address::generate(&env);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &old_recipient, 10, &token_client.address),
+        &str(&env, "before"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    let amendment_id = client.amend_proposal(
+        &owner_a,
+        &id,
+        &t(&env, &new_recipient, 25, &token_client.address),
+        &str(&env, "after"),
+        &(DEADLINE + 100),
+        &ProposalCategory::Payroll,
+    );
+    assert_eq!(amendment_id, 1);
+    let amended = client.get_proposal(&id);
+    assert_eq!(amended.status, ProposalStatus::Pending);
+    assert_eq!(amended.approvals, 0);
+    assert_eq!(amended.approval_weight, 0);
+    assert!(!client.has_approved(&id, &owner_a));
+    let history = client.get_proposal_amendments(&id);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.get(0).unwrap().version, 1);
+    assert_eq!(history.get(0).unwrap().previous_description, str(&env, "before"));
+}
+
+#[test]
+fn proposal_amendment_requires_owner_and_is_blocked_after_quorum() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "immutable after quorum"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_amend_proposal_metadata(
+            &owner_b,
+            &id,
+            &str(&env, "unauthorized"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    assert_eq!(
+        client.try_amend_proposal_metadata(
+            &owner_a,
+            &id,
+            &str(&env, "too late"),
+            &(DEADLINE + 100),
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::ProposalAlreadyReady))
+    );
 }
 
 #[test]
@@ -438,6 +592,546 @@ fn setup_three_owner_weighted(
     token_sac.mint(&contract_id, &1_000_000_000_000_i128);
 
     (env, client, owner_a, owner_b, owner_c, token_client)
+}
+
+#[test]
+fn proposal_comments_enforce_authorization_limits_and_emit_versioned_events() {
+    let (env, client, owner_a, _, _, non_owner, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "comment limits"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    assert_eq!(
+        client.try_add_comment(&non_owner, &proposal_id, &str(&env, "unauthorized"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, ""), &None),
+        Err(Ok(ContractError::EmptyComment))
+    );
+
+    let max_text = std::string::String::from("x").repeat(MAX_COMMENT_LEN as usize);
+    let max_text = str(&env, &max_text);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &max_text, &None),
+        Ok(Ok(1))
+    );
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let event_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: ProposalCommentAddedEvent = event_data.into_val(&env);
+    assert_eq!(event.proposal_id, proposal_id);
+    assert_eq!(event.comment_id, 1);
+    assert_eq!(event.version, EVENT_SCHEMA_VERSION);
+
+    let too_long = std::string::String::from("x").repeat(MAX_COMMENT_LEN as usize + 1);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, &too_long), &None),
+        Err(Ok(ContractError::CommentTooLong))
+    );
+
+    for _ in 1..MAX_COMMENTS_PER_PROPOSAL {
+        client.add_comment(&owner_a, &proposal_id, &str(&env, "ok"), &None);
+    }
+    assert_eq!(client.get_comment_count(&proposal_id), MAX_COMMENTS_PER_PROPOSAL);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, "one too many"), &None),
+        Err(Ok(ContractError::TooManyComments))
+    );
+}
+
+#[test]
+fn proposal_comments_follow_frozen_and_proposal_status_checks() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "comment authorization"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.set_discussion_reference(
+        &owner_a,
+        &proposal_id,
+        &str(&env, "https://example.test/thread"),
+        &None,
+    );
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+    client.freeze(&guardian);
+
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, "frozen"), &None),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    // Authorization runs before frozen-state checks, matching approve/execute/simulate_proposal.
+    assert_eq!(
+        client.try_add_comment(&non_owner, &proposal_id, &str(&env, "not an owner"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &proposal_id,
+            &str(&env, "https://example.test/other"),
+            &None,
+        ),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &proposal_id),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner,
+            &proposal_id,
+            &str(&env, "https://example.test/other"),
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&non_owner, &proposal_id),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    client.unfreeze(&approvers);
+    assert_eq!(
+        client.try_add_comment(&non_owner, &proposal_id, &str(&env, "not an owner"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner,
+            &proposal_id,
+            &str(&env, "https://example.test/other"),
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Ready proposals still accept comments and discussion references before execution.
+    client.approve(&owner_a, &proposal_id);
+    client.approve(&owner_b, &proposal_id);
+    assert_eq!(
+        client.get_proposal(&proposal_id).status,
+        ProposalStatus::Ready
+    );
+    let ready_hash = Some(BytesN::from_array(&env, &[9_u8; 32]));
+    let ready_comment_id =
+        client.add_comment(&owner_b, &proposal_id, &str(&env, "ready comment"), &ready_hash);
+    assert_eq!(ready_comment_id, 1);
+    assert_eq!(
+        client.get_comments(&proposal_id).get(0).unwrap().reference_hash,
+        ready_hash
+    );
+
+    client.execute(&owner_a, &proposal_id);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, "closed"), &None),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &proposal_id,
+            &str(&env, "https://example.test/after-exec"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &proposal_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+}
+
+#[test]
+fn proposal_comments_and_discussions_reject_expired_cancelled_and_missing_proposals() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+
+    // Nonexistent proposal errors on mutators and returns empty defaults on views.
+    assert_eq!(
+        client.try_add_comment(&owner_a, &999, &str(&env, "missing"), &None),
+        Err(Ok(ContractError::ProposalNotFound))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &999,
+            &str(&env, "https://example.test/missing"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotFound))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &999),
+        Err(Ok(ContractError::ProposalNotFound))
+    );
+    assert_eq!(client.get_comments(&999).len(), 0);
+    assert_eq!(client.get_comments_paged(&999, &0, &10).len(), 0);
+    assert_eq!(client.get_comment_count(&999), 0);
+    assert!(client.get_discussion_reference(&999).is_none());
+
+    // Cancelled proposal rejects comments and discussion updates/clears.
+    let cancelled_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "to cancel"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.set_discussion_reference(
+        &owner_a,
+        &cancelled_id,
+        &str(&env, "https://example.test/before-cancel"),
+        &None,
+    );
+    client.cancel_proposal(&owner_a, &cancelled_id);
+    assert_eq!(
+        client.try_add_comment(&owner_b, &cancelled_id, &str(&env, "after cancel"), &None),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &cancelled_id,
+            &str(&env, "https://example.test/after-cancel"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &cancelled_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+
+    // Expired proposal rejects comments and discussion updates/clears.
+    let expired_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "to expire"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.set_discussion_reference(
+        &owner_a,
+        &expired_id,
+        &str(&env, "https://example.test/before-expiry"),
+        &None,
+    );
+    env.ledger().with_mut(|li| {
+        li.timestamp = DEADLINE + 1;
+    });
+    assert_eq!(
+        client.try_add_comment(&owner_a, &expired_id, &str(&env, "after expiry"), &None),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &expired_id,
+            &str(&env, "https://example.test/after-expiry"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &expired_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+}
+
+#[test]
+fn non_owner_proposer_can_manage_own_discussion_reference_only() {
+    let (env, client, owner_a, owner_b, _, non_owner_proposer, token_client) = setup(2);
+    let other_non_owner = Address::generate(&env);
+    set_roles(
+        &env,
+        &client.address,
+        &non_owner_proposer,
+        &[Role::Proposer],
+    );
+
+    let own_proposal = client.create_proposal(
+        &non_owner_proposer,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "proposer discussion"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let owner_proposal = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "owner proposal"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    // Non-owner proposer cannot post on-chain comments (owner-only).
+    assert_eq!(
+        client.try_add_comment(&non_owner_proposer, &own_proposal, &str(&env, "comment"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Non-owner proposer can link, update, and clear discussion references on their own proposal.
+    let uri_1 = str(&env, "https://forum.example.test/topic/1");
+    client.set_discussion_reference(&non_owner_proposer, &own_proposal, &uri_1, &None);
+    assert_eq!(
+        client.get_discussion_reference(&own_proposal).unwrap().set_by,
+        non_owner_proposer
+    );
+
+    // An owner can overwrite the discussion reference and emit a versioned event.
+    let uri_2 = str(&env, "https://forum.example.test/topic/1#edited");
+    let hash_2 = Some(BytesN::from_array(&env, &[42_u8; 32]));
+    client.set_discussion_reference(&owner_b, &own_proposal, &uri_2, &hash_2);
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let set_evt_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let set_evt: ProposalDiscussionReferenceSetEvent = set_evt_data.into_val(&env);
+    assert_eq!(set_evt.proposal_id, own_proposal);
+    assert_eq!(set_evt.setter, owner_b);
+    assert_eq!(set_evt.version, EVENT_SCHEMA_VERSION);
+
+    let updated = client.get_discussion_reference(&own_proposal).unwrap();
+    assert_eq!(updated.uri, uri_2);
+    assert_eq!(updated.hash, hash_2);
+    assert_eq!(updated.set_by, owner_b);
+
+    // Non-owner proposer cannot touch another proposer's proposal or be impersonated by unrelated users.
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner_proposer,
+            &owner_proposal,
+            &uri_1,
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&other_non_owner, &own_proposal),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // While frozen, non-owner proposer reaches ContractFrozen on their own proposal, but Unauthorized on others.
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+    client.freeze(&guardian);
+    assert_eq!(
+        client.try_clear_discussion_reference(&non_owner_proposer, &own_proposal),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&non_owner_proposer, &owner_proposal),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    client.unfreeze(&approvers);
+
+    // Clearing emits ProposalDiscussionReferenceClearedEvent.
+    client.clear_discussion_reference(&non_owner_proposer, &own_proposal);
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let clr_evt_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let clr_evt: ProposalDiscussionReferenceClearedEvent = clr_evt_data.into_val(&env);
+    assert_eq!(clr_evt.proposal_id, own_proposal);
+    assert_eq!(clr_evt.clearer, non_owner_proposer);
+    assert_eq!(clr_evt.version, EVENT_SCHEMA_VERSION);
+    assert!(client.get_discussion_reference(&own_proposal).is_none());
+}
+
+#[test]
+fn v6_to_v7_migration_preserves_existing_proposals_for_comments_and_discussions() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "pre-v7 proposal"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    // Simulate a deployment running schema v6 before migrating to v7.
+    env.as_contract(&client.address, || {
+        env.storage().instance().set(&storage_version_key(), &6_u32);
+    });
+    assert_eq!(client.get_comment_count(&proposal_id), 0);
+    assert_eq!(client.get_comments(&proposal_id).len(), 0);
+    assert!(client.get_discussion_reference(&proposal_id).is_none());
+
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.migrate_storage(&approvers, &6, &7);
+    assert_eq!(client.get_storage_version(), 7);
+
+    let cid = client.add_comment(&owner_a, &proposal_id, &str(&env, "post-migration"), &None);
+    assert_eq!(cid, 1);
+    client.set_discussion_reference(
+        &owner_a,
+        &proposal_id,
+        &str(&env, "https://example.test/post-v7"),
+        &None,
+    );
+    assert_eq!(client.get_comment_count(&proposal_id), 1);
+    assert!(client.get_discussion_reference(&proposal_id).is_some());
+}
+
+#[test]
+fn discussion_references_validate_permissions_and_clear_cleanly() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "discussion link"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner,
+            &proposal_id,
+            &str(&env, "https://example.test/thread"),
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(&owner_a, &proposal_id, &str(&env, ""), &None),
+        Err(Ok(ContractError::InvalidDiscussionReference))
+    );
+    let too_long = std::string::String::from("x").repeat(MAX_DISCUSSION_URI_LEN as usize + 1);
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &proposal_id,
+            &str(&env, &too_long),
+            &None,
+        ),
+        Err(Ok(ContractError::DiscussionReferenceTooLong))
+    );
+
+    let hash = Some(BytesN::from_array(&env, &[7_u8; 32]));
+    let uri = str(&env, "https://example.test/thread");
+    client.set_discussion_reference(&owner_a, &proposal_id, &uri, &hash);
+    let stored = client.get_discussion_reference(&proposal_id).unwrap();
+    assert_eq!(stored.uri, uri);
+    assert_eq!(stored.hash, hash);
+    assert_eq!(stored.set_by, owner_a);
+
+    client.clear_discussion_reference(&owner_b, &proposal_id);
+    assert!(client.get_discussion_reference(&proposal_id).is_none());
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_b, &proposal_id),
+        Err(Ok(ContractError::InvalidDiscussionReference))
+    );
+}
+
+#[test]
+fn proposal_discussion_storage_bumps_persistent_and_instance_ttls() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "discussion storage TTL"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.add_comment(&owner_a, &proposal_id, &str(&env, "retained comment"), &None);
+    client.set_discussion_reference(
+        &owner_a,
+        &proposal_id,
+        &str(&env, "https://example.test/thread"),
+        &None,
+    );
+
+    let (comments_ttl, reference_ttl, instance_ttl) = env.as_contract(&client.address, || {
+        (
+            env.storage()
+                .persistent()
+                .get_ttl(&comments_key(proposal_id)),
+            env.storage()
+                .persistent()
+                .get_ttl(&discussion_ref_key(proposal_id)),
+            env.storage().instance().get_ttl(),
+        )
+    });
+    assert!(comments_ttl >= PERSISTENT_BUMP);
+    assert!(reference_ttl >= PERSISTENT_BUMP);
+    assert!(instance_ttl >= INSTANCE_BUMP);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn proposal_comment_pagination_is_bounded(offset in 0_u32..20, limit in 0_u32..20) {
+        let (env, client, owner_a, _, _, _, token_client) = setup(2);
+        let proposal_id = client.create_proposal(
+            &owner_a,
+            &t(&env, &Address::generate(&env), 1, &token_client.address),
+            &str(&env, "comment pagination"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+        for i in 0..5 {
+            client.add_comment(&owner_a, &proposal_id, &str(&env, &format!("comment {i}")), &None);
+        }
+
+        let comments = client.get_comments_paged(&proposal_id, &offset, &limit);
+        let expected = if limit == 0 || offset >= 5 {
+            0
+        } else {
+            (5 - offset).min(limit.min(50))
+        };
+        prop_assert_eq!(comments.len(), expected);
+    }
+
+    #[test]
+    fn proposal_comment_and_uri_lengths_round_trip_and_keep_ids_monotonic(
+        comment_len in 1_u32..=MAX_COMMENT_LEN,
+        uri_len in 1_u32..=MAX_DISCUSSION_URI_LEN,
+        comment_count in 1_u32..=6,
+    ) {
+        let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+        let proposal_id = client.create_proposal(
+            &owner_a,
+            &t(&env, &Address::generate(&env), 1, &token_client.address),
+            &str(&env, "proptest comments & uri"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+
+        let comment_text = std::string::String::from("a").repeat(comment_len as usize);
+        let comment_text = str(&env, &comment_text);
+        for idx in 1..=comment_count {
+            let author = if idx % 2 == 0 { &owner_b } else { &owner_a };
+            let id = client.add_comment(author, &proposal_id, &comment_text, &None);
+            prop_assert_eq!(id, idx);
+        }
+        prop_assert_eq!(client.get_comment_count(&proposal_id), comment_count);
+        let all = client.get_comments(&proposal_id);
+        prop_assert_eq!(all.len(), comment_count);
+        for i in 0..comment_count {
+            prop_assert_eq!(all.get(i).unwrap().id, i + 1);
+            prop_assert_eq!(all.get(i).unwrap().text.len(), comment_len);
+        }
+
+        let uri = std::string::String::from("u").repeat(uri_len as usize);
+        let uri = str(&env, &uri);
+        client.set_discussion_reference(&owner_a, &proposal_id, &uri, &None);
+        let stored = client.get_discussion_reference(&proposal_id).unwrap();
+        prop_assert_eq!(stored.uri.len(), uri_len);
+        prop_assert_eq!(stored.uri, uri);
+    }
 }
 
 // ─── Initialization ──────────────────────────────────────────────────────────
@@ -11059,6 +11753,111 @@ fn create_test_stream(
 }
 
 #[test]
+fn continuous_stream_rate_change_preserves_accrued_balance() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        NOW,
+        1_000,
+    );
+
+    set_timestamp(&env, NOW + 2);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 6);
+
+    set_timestamp(&env, NOW + 3);
+    let rate_id = client.create_stream_rate_proposal(
+        &owner_a,
+        &schedule_id,
+        &5_i128,
+        &str(&env, "raise stream rate"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &rate_id);
+    client.approve(&owner_b, &rate_id);
+    client.execute(&owner_c, &rate_id);
+
+    set_timestamp(&env, NOW + 5);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 19);
+    assert_eq!(client.get_stream_accrued(&schedule_id), 19);
+    assert_eq!(client.get_stream_claimable(&schedule_id), 0);
+}
+
+#[test]
+fn continuous_stream_top_up_requires_continuous_kind() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let transfer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "not a stream"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_create_stream_top_up(
+            &owner_a,
+            &transfer_id,
+            &100_i128,
+            &str(&env, "invalid stream top up"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::RecurringPaymentNotFound))
+    );
+}
+
+#[test]
+fn continuous_stream_rate_change_rejects_invalid_and_unchanged_rates() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        NOW,
+        1_000,
+    );
+    assert_eq!(
+        client.try_create_stream_rate_proposal(
+            &owner_a,
+            &schedule_id,
+            &0_i128,
+            &str(&env, "zero stream rate"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::InvalidStreamRate))
+    );
+    assert_eq!(
+        client.try_create_stream_rate_proposal(
+            &owner_a,
+            &schedule_id,
+            &3_i128,
+            &str(&env, "unchanged stream rate"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::StreamRateUnchanged))
+    );
+}
+
+#[test]
 fn continuous_stream_accrues_per_second_and_supports_partial_claims() {
     let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
     let recipient = Address::generate(&env);
@@ -11376,12 +12175,16 @@ fn permissionless_sweep_skips_live_proposals_and_is_idempotent_while_frozen() {
 fn storage_migration_registry_lists_supported_versions() {
     let (_, client, _, _, _, _, _) = setup(2);
     let supported = client.get_supported_storage_versions();
-    assert_eq!(supported.len(), 7);
+    assert_eq!(supported.len(), 11);
     assert!(supported.contains(0));
     assert!(supported.contains(3));
     assert!(supported.contains(4));
     assert!(supported.contains(5));
     assert!(supported.contains(6));
+    assert!(supported.contains(7));
+    assert!(supported.contains(8));
+    assert!(supported.contains(9));
+    assert!(supported.contains(10));
     assert!(supported.contains(STORAGE_SCHEMA_VERSION));
     assert!(client.is_storage_version_supported(&STORAGE_SCHEMA_VERSION));
     assert!(!client.is_storage_version_supported(&99));
@@ -12174,7 +12977,7 @@ fn test_treasury_zero_limit_blocks_outflows() {
 }
 
 #[test]
-fn test_storage_version_6_and_migrate_to_v6() {
+fn test_storage_version_10_and_migrate_storage_versions() {
     let (env, client, owner_a, owner_b, _, _, _) = setup(2);
 
     assert_eq!(client.get_storage_version(), STORAGE_SCHEMA_VERSION);
@@ -12183,25 +12986,56 @@ fn test_storage_version_6_and_migrate_to_v6() {
     approvers.push_back(owner_a.clone());
     approvers.push_back(owner_b.clone());
     assert_eq!(
-        client.try_migrate_storage(&approvers, &6, &6),
+        client.try_migrate_storage(&approvers, &10, &10),
         Err(Ok(ContractError::AlreadyMigrated))
     );
 
     env.as_contract(&client.address, || {
-        env.storage().instance().set(&storage_version_key(), &5_u32);
+        env.storage().instance().set(&storage_version_key(), &6_u32);
     });
-    assert_eq!(client.get_storage_version(), 5);
+    assert_eq!(client.get_storage_version(), 6);
 
     let mut solo_approver = Vec::new(&env);
     solo_approver.push_back(owner_a.clone());
     assert_eq!(
-        client.try_migrate_storage(&solo_approver, &5, &6),
+        client.try_migrate_to_v7(&solo_approver),
         Err(Ok(ContractError::ThresholdNotMet))
     );
 
-    client.migrate_storage(&approvers, &5, &6);
-    assert_eq!(client.get_storage_version(), 6);
+    client.migrate_to_v7(&approvers);
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let event_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: StorageMigratedEvent = event_data.into_val(&env);
+    assert_eq!(event.from_version, 6);
+    assert_eq!(event.to_version, 7);
+    assert_eq!(event.version, EVENT_SCHEMA_VERSION);
+    assert_eq!(client.get_storage_version(), 7);
     assert!(client.get_pending_upgrade().is_none());
+    assert_eq!(
+        client.try_migrate_to_v7(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+
+    client.migrate_to_v8(&approvers);
+    assert_eq!(client.get_storage_version(), 8);
+    assert_eq!(
+        client.try_migrate_to_v8(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    client.migrate_to_v9(&approvers);
+    assert_eq!(client.get_storage_version(), 9);
+    assert_eq!(
+        client.try_migrate_to_v9(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    client.migrate_to_v10(&approvers);
+    assert_eq!(client.get_storage_version(), 10);
+    assert_eq!(
+        client.try_migrate_to_v10(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
 }
 
 // ─── Adversarial & Property Tests for #940 & #939 ───────────────────────────

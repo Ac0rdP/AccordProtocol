@@ -110,3 +110,37 @@ test("imports scoped activity and rejects conflicting tokens or unsafe links", (
     parseFunds(json.replace(source, "javascript:void(0)")),
   ).toThrow();
 });
+
+import { replayActivity } from "./restrictedFunds";
+
+const replayFund: Fund = { ...fund, id: "R", activity: [] };
+const records = [
+  { id: "alloc-1", date: jan, kind: "allocation" as const, amount: "10", source },
+  { id: "pay-1", date: feb, kind: "payment" as const, amount: "3.5", source, evidence: { Receipt: "R1" } },
+  { id: "xfer-1", date: feb, kind: "transfer out" as const, amount: "1", counterpart: "B", reason: "Travel" },
+];
+
+test("replay rebuilds the balance and a repeated import changes nothing", () => {
+  const first = replayActivity(replayFund, records);
+  expect(first.applied).toEqual(["alloc-1", "pay-1", "xfer-1"]);
+  expect(first.balance).toBe(55000000n);
+  const second = replayActivity(first.fund, records);
+  expect(second.applied).toEqual([]);
+  expect(second.ignored).toEqual(["alloc-1", "pay-1", "xfer-1"]);
+  expect(second.balance).toBe(first.balance);
+  expect(second.fund.activity).toHaveLength(3);
+});
+
+test("replay reports conflicting IDs, scope mismatches and in-batch clashes", () => {
+  const base = replayActivity(replayFund, records).fund;
+  const result = replayActivity(base, [
+    { ...records[0], amount: "99" },
+    { ...records[1], token: "XLM" } as never,
+    { id: "new", date: feb, kind: "allocation", amount: "1", source },
+    { id: "new", date: feb, kind: "allocation", amount: "2", source },
+  ]);
+  expect(result.conflicts.map((c) => c.id)).toEqual(["alloc-1", "pay-1", "new"]);
+  expect(result.applied).toEqual(["new"]);
+  expect(result.balance).toBe(65000000n);
+  expect(base.activity).toHaveLength(3);
+});

@@ -6,6 +6,7 @@ import {
   createGovernanceScenario,
   exportGovernanceComparisonBrief,
   formatGovernanceComparisonBrief,
+  governanceSettingsTable,
   recommendFeasibleThresholds,
   type GovernanceScenario,
   type ScenarioMember,
@@ -40,6 +41,9 @@ export function GovernanceScenarioEditor({ members, threshold }: GovernanceScena
   const [briefText, setBriefText] = useState<string | null>(null);
 
   const recommendation = recommendFeasibleThresholds(scenario, minSignerCount, absenceTolerance);
+  const settings = governanceSettingsTable(scenario);
+  const settingsChanges = settings.rows.filter((row) => row.status !== "unchanged");
+  const thresholdChanged = settings.threshold.before !== settings.threshold.after;
 
   function apply(preset: (typeof GOVERNANCE_PRESETS)[keyof typeof GOVERNANCE_PRESETS]) {
     setOverride({
@@ -103,6 +107,35 @@ export function GovernanceScenarioEditor({ members, threshold }: GovernanceScena
           </li>
         ))}
       </ul>
+
+      {(settingsChanges.length > 0 || thresholdChanged) && (
+        <table
+          data-testid="governance-settings-diff"
+          className="mb-4 w-full text-left text-xs text-zinc-400"
+        >
+          <caption className="mb-1 text-left text-zinc-500">
+            {`Threshold ${settings.threshold.before} → ${settings.threshold.after}`}
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Owner</th>
+              <th scope="col">Change</th>
+              <th scope="col">Weight</th>
+              <th scope="col">Roles</th>
+            </tr>
+          </thead>
+          <tbody>
+            {settingsChanges.map((row) => (
+              <tr key={row.address}>
+                <td className="font-mono text-zinc-300">{row.address}</td>
+                <td>{row.status === "added" ? "Newly added" : row.status === "removed" ? "Removed" : "Changed"}</td>
+                <td>{`${row.beforeWeight ?? "—"} → ${row.afterWeight ?? "—"}`}</td>
+                <td>{`${row.beforeRoles?.join(", ") || "—"} → ${row.afterRoles?.join(", ") || "—"}`}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
 
       <div className="mb-3 flex flex-wrap gap-4 text-sm">
         <label className="flex items-center gap-2 text-zinc-400">
