@@ -61,6 +61,14 @@
 | `check_proposal_dependencies(id)`                                     | Validates if all dependencies have executed      | Execution gate check         |
 | `create_treasury_limit_proposal(proposer, token, limit, window, ...)`  | Creates per-asset treasury spend limit proposal  | Treasury policy settings     |
 | `get_asset_treasury_accounting(token)`                                | Returns per-asset treasury accounting record     | Treasury balance/limit panel |
+| `add_comment(author, proposal_id, text, reference_hash)`              | Appends an owner comment (optional 32-byte hash) | Proposal discussion panel    |
+| `get_comments(proposal_id)`                                           | Returns all comments on a proposal               | Proposal discussion panel    |
+| `get_comments_paged(proposal_id, offset, limit)`                      | Paginated comments slice (capped at 50)          | Proposal discussion panel    |
+| `get_comment_count(proposal_id)`                                      | Returns total comments on a proposal             | Proposal card / header count |
+| `set_discussion_reference(setter, proposal_id, uri, hash)`            | Links or updates an off-chain thread URI + hash  | Proposal discussion link     |
+| `get_discussion_reference(proposal_id)`                               | Returns linked discussion reference if present   | Proposal discussion link     |
+| `clear_discussion_reference(clearer, proposal_id)`                    | Removes linked discussion reference              | Proposal discussion link     |
+| `migrate_to_v7(approvers)`                                            | Upgrades storage schema `6` → `7` (or `migrate_storage`) | Operator migration script |
 
 See [EVENTS.md](./EVENTS.md) for a full catalog of events emitted by the contract and parsed by the off-chain indexer.
 
@@ -249,6 +257,8 @@ Accord uses two patterns:
 | `("TRWIND", token)`   | Per-asset treasury spending window seconds (`u64`)     |
 | `("TRSPENT", token)`  | Per-asset treasury spent tracker (`SpentTracker`)      |
 | `("TRTOT", token)`    | Per-asset treasury lifetime total spent (`i128`)       |
+| `("PCOMM", id)`       | Proposal comments list (`Vec<ProposalComment>`)         |
+| `("PDISC", id)`       | Proposal discussion reference (`DiscussionReference`)   |
 
 Tuples are preferred over concatenated strings because Soroban hashes the entire key structure natively — string concatenation would require heap allocation and introduces ambiguity (`"PROP1"` vs `"PRO" + "P1"` are indistinguishable as strings, but distinct as tuples). Tuple keys are zero-copy, structurally unambiguous, and compose cleanly with Soroban's type-safe storage API.
 
@@ -1349,6 +1359,9 @@ Every event the contract emits carries a topic symbol (§7) that the indexer use
 | `upgraded` | `UpgradeExecutedEvent` | `events` |
 | `btch_crt` | `BatchProposalCreatedEvent` | `events` (batch metadata) |
 | `btch_exec` | `BatchProposalExecutedEvent` | `events` (batch metadata) |
+| `comment` | `ProposalCommentAddedEvent` | `events` (on-chain proposal comment log) |
+| `discref` | `ProposalDiscussionReferenceSetEvent` | `events` (proposal discussion link state) |
+| `disc_clr` | `ProposalDiscussionReferenceClearedEvent` | `events` (proposal discussion link cleared) |
 
 Only `executed` and `rpay` move real tokens, so only those two feed the spend and treasury-flow aggregates — the same rule the frontend already applies client-side (`filterExecutedTransfers` in `frontend/src/lib/analytics.ts`). Every other event type is still indexed into `events` (and, where it changes proposal or schedule state, into the corresponding materialized table) because `GET /proposals/:id`'s `timeline` and `GET /proposals/:id`'s audit trail need the full history, not just the transfers.
 
