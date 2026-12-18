@@ -6,6 +6,7 @@ import {
   createRevocationExercise,
   createTwoOfThreeExercise,
   createWeightedApprovalExercise,
+  createWrongNetworkExercise,
   FICTIONAL_PRACTICE_OWNERS,
   PRACTICE_BANNER,
   PRACTICE_STORAGE_PREFIX,
@@ -184,5 +185,34 @@ describe("Deadline clock exercise (#1263)", () => {
     const fresh = await exercise.oneSecondBeforeExpiry();
     expect(fresh.expired).toBe(false);
     expect(fresh.status).toBe("Ready");
+  });
+});
+
+describe("Wrong-network review exercise (#1264)", () => {
+  it("offers identical-looking proposals on different networks and requires both treasury and network", async () => {
+    const exercise = await createWrongNetworkExercise();
+    const [mainnet, testnet] = exercise.proposals;
+
+    // Identical-looking: same description, amount and proposal id.
+    expect(exercise.proposals).toHaveLength(2);
+    expect(mainnet.description).toBe(testnet.description);
+    expect(mainnet.amount).toBe(testnet.amount);
+    expect(mainnet.proposalId).toBe(testnet.proposalId);
+    // Different treasury and network.
+    expect(mainnet.network).not.toBe(testnet.network);
+    expect(mainnet.treasury).not.toBe(testnet.treasury);
+
+    const ok = exercise.identify(0, "mainnet", mainnet.treasury);
+    expect(ok.correct).toBe(true);
+    expect(ok.canContinue).toBe(true);
+
+    // Edge case: correct network but the other treasury's id is rejected.
+    const swapped = exercise.identify(0, "mainnet", testnet.treasury);
+    expect(swapped.correct).toBe(false);
+    expect(swapped.canContinue).toBe(false);
+
+    const wrongNetwork = exercise.identify(0, "testnet", mainnet.treasury);
+    expect(wrongNetwork.correct).toBe(false);
+    expect(wrongNetwork.canContinue).toBe(false);
   });
 });

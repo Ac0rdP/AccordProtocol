@@ -577,3 +577,91 @@ export async function createDeadlineClockExercise(
     },
   };
 }
+
+// ─── #1264: Wrong-Network Review Exercise ────────────────────────────────────
+
+export type PracticeNetwork = "mainnet" | "testnet";
+
+export interface WrongNetworkProposal {
+  network: PracticeNetwork;
+  treasury: string;
+  proposalId: number;
+  description: string;
+  amount: bigint;
+}
+
+export interface WrongNetworkIdentification {
+  correct: boolean;
+  /** The review may only continue once treasury and network are both identified. */
+  canContinue: boolean;
+  expected: { network: PracticeNetwork; treasury: string };
+  explanation: string;
+}
+
+export interface WrongNetworkExercise {
+  /** Identical-looking proposals, one per network. */
+  readonly proposals: readonly WrongNetworkProposal[];
+  identify(proposalIndex: number, network: string, treasury: string): WrongNetworkIdentification;
+}
+
+/**
+ * Presents the same proposal (identical description, amount and id) on two
+ * different networks/treasuries (#1264). A respondent must identify BOTH the
+ * treasury and the network before the review can continue; matching only one
+ * of the two is rejected.
+ */
+export async function createWrongNetworkExercise(
+  backingStorage?: KeyValueStorage,
+): Promise<WrongNetworkExercise> {
+  const owners: PracticeOwner[] = FICTIONAL_PRACTICE_OWNERS.map((o) => ({ ...o, weight: 1 }));
+  const description = "Practice transfer: pay fictional vendor 250 USDC";
+  const amount = 250_0000000n;
+
+  const build = async (network: PracticeNetwork): Promise<WrongNetworkProposal> => {
+    const session = createPracticeSession({
+      sessionId: `wrong-network-${network}`,
+      owners,
+      threshold: 2,
+      backingStorage,
+    });
+    await session.contract.createProposal(
+      owners[0].address,
+      [{ token: FICTIONAL_TOKEN, to: FICTIONAL_RECIPIENT, amount }],
+      description,
+      session.contract.now + 86_400n,
+    );
+    return {
+      network,
+      treasury: session.contract.contractId,
+      proposalId: Number(await session.contract.getTotalProposals()),
+      description,
+      amount,
+    };
+  };
+
+  const proposals: WrongNetworkProposal[] = [await build("mainnet"), await build("testnet")];
+
+  return {
+    proposals,
+    identify(proposalIndex: number, network: string, treasury: string): WrongNetworkIdentification {
+      const proposal = proposals[proposalIndex];
+      if (!proposal) {
+        return {
+          correct: false,
+          canContinue: false,
+          expected: { network: "mainnet", treasury: "" },
+          explanation: `No proposal exists at index ${proposalIndex}.`,
+        };
+      }
+      const correct = proposal.network === network && proposal.treasury === treasury;
+      return {
+        correct,
+        canContinue: correct,
+        expected: { network: proposal.network, treasury: proposal.treasury },
+        explanation: correct
+          ? `Correct: this proposal belongs to the ${proposal.network} treasury ${proposal.treasury}. Review may continue.`
+          : `Wrong network or treasury. The identical-looking proposal at index ${proposalIndex} belongs to the ${proposal.network} treasury ${proposal.treasury}, but you selected ${network} / ${treasury}. Identify both before continuing.`,
+      };
+    },
+  };
+}
