@@ -12,8 +12,13 @@ import { CreateWeightChangeProposalModal } from "../components/CreateWeightChang
 import { PageState } from "../components/PageState";
 import { EmptyState } from "../components/EmptyState";
 import { GovernanceHealthWidget } from "../components/GovernanceHealthWidget";
+import { GovernanceScenarioEditor } from "../components/GovernanceScenarioEditor";
 import { EditableOwnerLabel } from "../components/EditableOwnerLabel";
-import type { Owner, Role } from "../types/accord";
+import {
+  getOpenProposalsForDepartingOwner,
+  getRecurringPaymentsForDepartingOwner,
+} from "../lib/workflows";
+import type { Owner, Proposal, RecurringPayment, Role } from "../types/accord";
 
 function OwnerLink({
   to,
@@ -77,7 +82,102 @@ type OwnersPageProps = {
   loading?: boolean;
   error?: string | null;
   onRetry?: () => void;
+  /**
+   * Treasury handover (#1240, #1243): open proposals and recurring payment
+   * schedules to check a departing owner's involvement against. Omit to
+   * keep the handover section hidden — existing callers are unaffected.
+   */
+  openProposals?: Proposal[];
+  recurringPayments?: RecurringPayment[];
 };
+
+/**
+ * #1240 / #1243 — read-only summary of a departing owner's open
+ * governance and recurring-payment involvement, for the handover
+ * checklist (#1239). Scoped to whatever proposals/schedules the caller
+ * passes in — this never fetches or submits anything itself.
+ */
+function OwnerHandoverSection({
+  owners,
+  ownerAddresses,
+  openProposals,
+  recurringPayments,
+}: {
+  owners: Owner[];
+  ownerAddresses: string[];
+  openProposals: Proposal[];
+  recurringPayments: RecurringPayment[];
+}) {
+  const [departingAddress, setDepartingAddress] = useState("");
+
+  if (owners.length === 0) return null;
+
+  const involvedProposals = departingAddress
+    ? getOpenProposalsForDepartingOwner(openProposals, departingAddress)
+    : [];
+  const involvedPayments = departingAddress
+    ? getRecurringPaymentsForDepartingOwner(recurringPayments, departingAddress)
+    : [];
+
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-3">
+      <h3 className="text-sm font-semibold text-zinc-200">Owner handover</h3>
+      <p className="text-xs text-zinc-400">
+        Check what a departing owner is still tied up in before starting a handover.
+      </p>
+      <select
+        value={departingAddress}
+        onChange={(e) => setDepartingAddress(e.target.value)}
+        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200"
+      >
+        <option value="">Select a departing owner…</option>
+        {owners.map((owner, idx) => (
+          <option key={owner.address} value={ownerAddresses[idx] ?? owner.address}>
+            {owner.label || owner.address}
+          </option>
+        ))}
+      </select>
+      {departingAddress && (
+        <div className="space-y-3 pt-2 text-sm text-zinc-300">
+          <div>
+            <p className="text-xs uppercase tracking-wide text-zinc-500 mb-1">
+              Open proposals ({involvedProposals.length})
+            </p>
+            {involvedProposals.length === 0 ? (
+              <p className="text-xs text-zinc-500">No open proposals involve this owner.</p>
+            ) : (
+              <ul className="space-y-1">
+                {involvedProposals.map(({ proposal, involvement }) => (
+                  <li key={proposal.id} className="flex items-center justify-between">
+                    <span>#{proposal.id} — {proposal.description || proposal.kind}</span>
+                    <span className="text-xs text-zinc-500">{involvement}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div>
+            <p className="text-xs uppercase tracking-wide text-zinc-500 mb-1">
+              Recurring payments ({involvedPayments.length})
+            </p>
+            {involvedPayments.length === 0 ? (
+              <p className="text-xs text-zinc-500">No recurring schedules involve this owner.</p>
+            ) : (
+              <ul className="space-y-1">
+                {involvedPayments.map(({ schedule, involvement }) => (
+                  <li key={schedule.id} className="flex items-center justify-between">
+                    <span>#{schedule.id} — {schedule.amount} {schedule.token}</span>
+                    <span className="text-xs text-zinc-500">{involvement}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 const ROLE_STYLES: Record<Role, string> = {
   Owner: "border-emerald-500/20 bg-emerald-500/10 text-emerald-300",
@@ -120,6 +220,8 @@ export function OwnersPage({
   loading = false,
   error = null,
   onRetry,
+  openProposals = [],
+  recurringPayments = [],
 }: OwnersPageProps) {
   const {
     weights: liveWeights,
@@ -276,6 +378,17 @@ export function OwnersPage({
           threshold={threshold}
           totalOwners={totalOwners}
           loading={weightsLoading && Object.keys(weights).length === 0}
+        />
+      )}
+
+      {owners.length > 0 && (
+        <GovernanceScenarioEditor
+          members={owners.map((owner) => ({
+            address: owner.fullAddress || owner.address,
+            weight: typeof owner.weight === "number" ? owner.weight : 1,
+            roles: owner.roles,
+          }))}
+          threshold={threshold}
         />
       )}
 
@@ -611,6 +724,13 @@ export function OwnersPage({
           </p>
         )}
       </div>
+
+      <OwnerHandoverSection
+        owners={owners}
+        ownerAddresses={ownerAddresses}
+        openProposals={openProposals}
+        recurringPayments={recurringPayments}
+      />
 
       {weightModalOwner && (
         <CreateWeightChangeProposalModal

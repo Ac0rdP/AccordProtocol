@@ -26,15 +26,21 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_CORPUS_DIR = join(ROOT, "contracts/fuzz/corpus");
 const DEFAULT_CARGO_TOML = join(ROOT, "contracts/fuzz/Cargo.toml");
 
+// A leading `\b` fails to anchor whenever an underscore sits right before
+// the token — `_` counts as a word character to `\b`, so e.g.
+// "FUZZ_HEADER_ghp_xxxx" (a realistic fuzz-corpus shape, env-var-style
+// prefix joined with `_`) would never match `\bghp_...`. `(?<![A-Za-z0-9])`
+// still blocks a genuine mid-identifier false positive (a preceding letter
+// or digit) while allowing the realistic underscore-joined case through.
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA|EC|OPENSSH|PRIVATE) KEY-----[\s\S]*?-----END (?:RSA|EC|OPENSSH|PRIVATE) KEY-----/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/g,
+  /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b/g,
+  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}\b/g,
+  /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{20,}\b/g,
   /\bBearer\s+[A-Za-z0-9._~-]{16,}\b/gi,
   /\b(?:postgres|postgresql|mysql|redis|smtps?):\/\/[^\s"'<>]+/gi,
   /\b(SECRET|API_TOKEN|ACCESS_TOKEN|PRIVATE_KEY|RPC_KEY|DATABASE_URL)\s*=\s*([^\s"'<>]+)/gi,
-  /\bS[A-Z2-7]{55}\b/g,
+  /(?<![A-Za-z0-9])S[A-Z2-7]{55}\b/g,
 ];
 
 /**
@@ -46,9 +52,15 @@ export function redactSecrets(input) {
     /-----BEGIN (?:RSA|EC|OPENSSH|PRIVATE) KEY-----[\s\S]*?-----END (?:RSA|EC|OPENSSH|PRIVATE) KEY-----/g,
     "[REDACTED_PRIVATE_KEY]",
   );
-  text = text.replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
-  text = text.replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[REDACTED_GH_TOKEN]");
-  text = text.replace(/\bxox[baprs]-[A-Za-z0-9-]{20,}\b/g, "[REDACTED_SLACK_TOKEN]");
+  text = text.replace(/(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
+  text = text.replace(
+    /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{20,}\b/g,
+    "[REDACTED_GH_TOKEN]",
+  );
+  text = text.replace(
+    /(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{20,}\b/g,
+    "[REDACTED_SLACK_TOKEN]",
+  );
   text = text.replace(/\bBearer\s+[A-Za-z0-9._~-]{12,}\b/gi, "Bearer [REDACTED_TOKEN]");
   text = text.replace(
     /\b((?:postgres|postgresql|mysql|redis|smtps?):\/\/)[^\s"'<>]+/gi,
@@ -58,7 +70,7 @@ export function redactSecrets(input) {
     /\b(SECRET|API_TOKEN|ACCESS_TOKEN|PRIVATE_KEY|RPC_KEY|DATABASE_URL|PASSWORD)\s*=\s*([^\s"'<>]+)/gi,
     "$1=[REDACTED]",
   );
-  text = text.replace(/\bS[A-Z2-7]{55}\b/g, "[REDACTED_STELLAR_SEED]");
+  text = text.replace(/(?<![A-Za-z0-9])S[A-Z2-7]{55}\b/g, "[REDACTED_STELLAR_SEED]");
   return text;
 }
 

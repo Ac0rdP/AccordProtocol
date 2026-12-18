@@ -4,6 +4,7 @@
  * Simulation-based reads, address validation, full bigint precision.
  */
 
+import { canonicalJson, sha256Hex, snapshotFromProposal, type ProposalSnapshot } from "./review.js";
 import {
   Account,
   Contract,
@@ -214,6 +215,68 @@ export class AccordClient {
   public async getProposal(proposalId: bigint | number): Promise<Proposal> {
     const scVal = await this.simulateView("get_proposal", [u64ToScVal(proposalId)]);
     return scValToProposal(scVal);
+  }
+
+  /**
+   * Reads a proposal and records it as a historical snapshot at the current
+   * ledger, for offline review folders and `verifySnapshotAgainstLive`.
+   * Read-only: it never signs or submits.
+   */
+  public async captureProposalSnapshot(
+    proposalId: bigint | number,
+    opts: { approvers?: string[] } = {}
+  ): Promise<ProposalSnapshot> {
+    const proposal = await this.getProposal(proposalId);
+    let ledger: number;
+    try {
+      ledger = (await this.server.getLatestLedger()).sequence;
+    } catch (err: unknown) {
+      throw new AccordRpcError(
+        `Could not read the latest ledger: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    return snapshotFromProposal(proposal, {
+      contractId: this.contractId,
+      networkPassphrase: this.networkPassphrase,
+      ledger,
+      approvers: opts.approvers,
+    });
+  }
+
+  /**
+   * Builds an offline review bundle from one consistent ledger view (#1249).
+   * The latest ledger is read before and after the proposal and approver reads;
+   * if they differ the export fails rather than mixing ledgers. Read-only.
+   */
+  public async exportProposalReviewBundle(
+    proposalId: bigint | number,
+    opts: { network?: string; capturedAt?: Date } = {}
+  ): Promise<string> {
+    const readLedger = async (): Promise<number> => {
+      try {
+        return (await this.server.getLatestLedger()).sequence;
+      } catch (err: unknown) {
+        throw new AccordRpcError(
+          `Could not read the latest ledger: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    };
+    const first = await readLedger();
+    const proposal = await this.getProposal(proposalId);
+    const approvers = await this.getApprovers(proposalId);
+    const approvals = await Promise.all(
+      approvers.map(async (approver) => ({ approver, weight: await this.getOwnerWeight(approver) }))
+    );
+    const second = await readLedger();
+    const ledger = assertConsistentLedger([first, second]);
+    return serializeProposalReviewBundle({
+      network: opts.network ?? this.networkPassphrase,
+      treasury: this.contractId,
+      ledger,
+      proposal,
+      approvals,
+      capturedAt: opts.capturedAt ?? new Date(),
+    });
   }
 
   public async getProposalsPaged(offset: bigint | number, limit = 20): Promise<Proposal[]> {
@@ -1032,4 +1095,226 @@ function scValToRecurringPaymentList(scVal: xdr.ScVal): RecurringPayment[] {
     return [];
   }
   return scVal.vec()!.map(scValToRecurringPayment);
+}
+
+// ─── Offline proposal review bundle (#1249) ─────────────────────────────────
+// Pure serialization helpers. A bundle is untrusted historical data: parsing
+// one never performs network I/O, signing, or any wallet action.
+
+export const PROPOSAL_REVIEW_BUNDLE_VERSION = 1;
+
+export interface ProposalReviewBundleInput {
+  network: string;
+  treasury: string;
+  ledger: bigint | number | string;
+  proposal: Proposal;
+  approvals: Array<{ approver: string; weight: bigint | number | string }>;
+  /** When the bundle was captured. Omitted from the bundle when not given. */
+  capturedAt?: Date | string;
+}
+
+export interface ProposalReviewBundle {
+  version: number;
+  network: string;
+  treasury: string;
+  /** Large integers are preserved as decimal strings. */
+  ledger: string;
+  /** ISO-8601 capture time, when the exporter recorded one. */
+  capturedAt?: string;
+  proposal: Record<string, string | number | null>;
+  approvals: Array<{ approver: string; weight: string }>;
+}
+
+function intToString(value: bigint | number | string, field: string): string {
+  const s = typeof value === "string" ? value.trim() : String(value);
+  if (!/^-?\d+$/.test(s)) {
+    throw new AccordValidationError(field, `must be an integer`);
+  }
+  return s;
+}
+
+function isoTimestamp(value: Date | string): string {
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  if (Number.isNaN(ms)) throw new AccordValidationError("capturedAt", "must be a valid timestamp");
+  return new Date(ms).toISOString();
+}
+
+export function serializeProposalReviewBundle(input: ProposalReviewBundleInput): string {
+  const p = input.proposal;
+  const bundle: ProposalReviewBundle = {
+    version: PROPOSAL_REVIEW_BUNDLE_VERSION,
+    network: input.network,
+    treasury: input.treasury,
+    ledger: intToString(input.ledger, "ledger"),
+    ...(input.capturedAt === undefined ? {} : { capturedAt: isoTimestamp(input.capturedAt) }),
+    proposal: {
+      id: p.id.toString(),
+      proposer: p.proposer,
+      description: p.description,
+      deadline: p.deadline.toString(),
+      approvals: p.approvals,
+      approval_weight: p.approval_weight,
+      status: String(p.status),
+      kind: typeof p.kind === "string" ? p.kind : JSON.stringify(p.kind, (_k, v) => (typeof v === "bigint" ? v.toString() : v)),
+      ready_at: p.ready_at.toString(),
+      quorum_weight: p.quorum_weight,
+      category: String(p.category),
+      attachment_hash: p.attachment_hash,
+    },
+    approvals: input.approvals.map((a) => ({
+      approver: a.approver,
+      weight: intToString(a.weight, "approval weight"),
+    })),
+  };
+  return JSON.stringify(bundle);
+}
+
+/** Parses a bundle; rejects malformed input and unsupported versions. */
+export function parseProposalReviewBundle(raw: string): ProposalReviewBundle {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new AccordValidationError("bundle", "Review bundle is not valid JSON");
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new AccordValidationError("bundle", "Review bundle must be an object");
+  }
+  const b = data as Partial<ProposalReviewBundle>;
+  if (b.version !== PROPOSAL_REVIEW_BUNDLE_VERSION) {
+    throw new AccordValidationError("version", `Unsupported review bundle version: ${String(b.version)}`);
+  }
+  if (
+    typeof b.network !== "string" ||
+    typeof b.treasury !== "string" ||
+    typeof b.ledger !== "string" ||
+    typeof b.proposal !== "object" ||
+    b.proposal === null ||
+    !Array.isArray(b.approvals)
+  ) {
+    throw new AccordValidationError("bundle", "Review bundle is missing required fields");
+  }
+  if (b.capturedAt !== undefined && (typeof b.capturedAt !== "string" || Number.isNaN(Date.parse(b.capturedAt)))) {
+    throw new AccordValidationError("capturedAt", "Review bundle capturedAt must be an ISO-8601 timestamp");
+  }
+  return b as ProposalReviewBundle;
+}
+
+/**
+ * Throws unless every read in a bundle came from the same ledger (#1249).
+ * A bundle stitched from different ledgers could show terms and approvals that
+ * never existed together, so it is refused rather than exported.
+ */
+export function assertConsistentLedger(ledgers: number[]): number {
+  if (ledgers.length === 0) throw new AccordValidationError("ledgers", "No ledger reads to compare");
+  const distinct = [...new Set(ledgers)];
+  if (distinct.length > 1) {
+    throw new AccordRpcError(
+      `Reads disagree about the source ledger (${distinct.join(", ")}); not exporting an inconsistent bundle`
+    );
+  }
+  return distinct[0];
+}
+
+// ─── Checksum (#1251) ────────────────────────────────────────────────────────
+
+/**
+ * Canonical text of a bundle: keys sorted recursively and approvals sorted by
+ * approver, so key order and approval order never change the digest. Any
+ * change to a value, including a one-unit payment change, does.
+ */
+export function canonicalProposalReviewBundle(bundle: ProposalReviewBundle | string): string {
+  const parsed = typeof bundle === "string" ? parseProposalReviewBundle(bundle) : bundle;
+  const approvals = [...parsed.approvals].sort((a, b) => (a.approver < b.approver ? -1 : a.approver > b.approver ? 1 : 0));
+  return canonicalJson({ ...parsed, approvals });
+}
+
+/**
+ * SHA-256 (lowercase hex) of the canonical bundle content.
+ *
+ * Integrity, not authenticity: the digest shows the content is unchanged since
+ * the digest was computed. It does not show who made the bundle or that it is
+ * true. Anyone who edits a bundle can recompute the digest, so publish it over
+ * a separate trusted channel, or sign it, before relying on it.
+ */
+export async function proposalReviewBundleDigest(bundle: ProposalReviewBundle | string): Promise<string> {
+  return sha256Hex(canonicalProposalReviewBundle(bundle));
+}
+
+// ─── Comparison (#1253) ──────────────────────────────────────────────────────
+
+export interface ReviewBundleFieldChange {
+  field: string;
+  before: string | number | null;
+  after: string | number | null;
+}
+
+export interface ReviewBundleDiff {
+  /** Fields that define what the proposal does. */
+  terms: ReviewBundleFieldChange[];
+  status: { before: string; after: string } | null;
+  approvals: {
+    added: Array<{ approver: string; weight: string }>;
+    removed: Array<{ approver: string; weight: string }>;
+    weightChanged: Array<{ approver: string; before: string; after: string }>;
+  };
+  identical: boolean;
+}
+
+const TERM_FIELDS = [
+  "proposer",
+  "description",
+  "kind",
+  "deadline",
+  "ready_at",
+  "quorum_weight",
+  "category",
+  "attachment_hash",
+] as const;
+
+/**
+ * Diffs the terms, status and approval set of two bundles of one proposal.
+ * Bundles of a different network, treasury or proposal id are rejected.
+ * Approval order is ignored.
+ */
+export function diffProposalReviewBundles(
+  before: ProposalReviewBundle | string,
+  after: ProposalReviewBundle | string
+): ReviewBundleDiff {
+  const a = typeof before === "string" ? parseProposalReviewBundle(before) : before;
+  const b = typeof after === "string" ? parseProposalReviewBundle(after) : after;
+  if (a.network !== b.network || a.treasury !== b.treasury || String(a.proposal.id) !== String(b.proposal.id)) {
+    throw new AccordValidationError(
+      "bundles",
+      "Bundles describe different proposals (network, treasury or proposal id differ); refusing to compare"
+    );
+  }
+
+  const terms: ReviewBundleFieldChange[] = [];
+  for (const field of TERM_FIELDS) {
+    const x = a.proposal[field] ?? null;
+    const y = b.proposal[field] ?? null;
+    if (x !== y) terms.push({ field, before: x, after: y });
+  }
+  const statusBefore = String(a.proposal.status);
+  const statusAfter = String(b.proposal.status);
+
+  const weights = (bundle: ProposalReviewBundle) => new Map(bundle.approvals.map((x) => [x.approver, x.weight]));
+  const wa = weights(a);
+  const wb = weights(b);
+  const byApprover = (x: { approver: string }, y: { approver: string }) => (x.approver < y.approver ? -1 : x.approver > y.approver ? 1 : 0);
+  const added = [...wb].filter(([k]) => !wa.has(k)).map(([approver, weight]) => ({ approver, weight })).sort(byApprover);
+  const removed = [...wa].filter(([k]) => !wb.has(k)).map(([approver, weight]) => ({ approver, weight })).sort(byApprover);
+  const weightChanged = [...wa]
+    .filter(([k, w]) => wb.has(k) && wb.get(k) !== w)
+    .map(([approver, w]) => ({ approver, before: w, after: wb.get(approver)! }))
+    .sort(byApprover);
+
+  const status = statusBefore === statusAfter ? null : { before: statusBefore, after: statusAfter };
+  return {
+    terms,
+    status,
+    approvals: { added, removed, weightChanged },
+    identical: terms.length === 0 && !status && !added.length && !removed.length && !weightChanged.length,
+  };
 }

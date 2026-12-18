@@ -45,6 +45,7 @@ mod schedule;
 mod scope;
 mod templates;
 mod workflows;
+mod quorum_time;
 
 #[cfg(test)]
 mod contract_tests;

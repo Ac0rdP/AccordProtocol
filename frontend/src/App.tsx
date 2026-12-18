@@ -49,6 +49,7 @@ import { AuditLogPage } from "./pages/AuditLogPage";
 import { BulkActionsPage } from "./pages/BulkActionsPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { FreshnessPage } from "./pages/FreshnessPage";
+import { OfflineReviewPage } from "./pages/OfflineReviewPage";
 import { HistoryPage } from "./pages/HistoryPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { NotificationSchedulePage } from "./pages/NotificationSchedulePage";
@@ -733,6 +734,7 @@ export default function App() {
             <Route path="notifications" element={<NotificationSchedulePage />} />
             <Route path="alerts" element={<AlertRulesPage />} />
             <Route path="freshness" element={<FreshnessPage />} />
+            <Route path="offline-review" element={<OfflineReviewPage />} />
             <Route
               path="owners"
               element={
