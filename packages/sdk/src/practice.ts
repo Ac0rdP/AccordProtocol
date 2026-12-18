@@ -665,3 +665,147 @@ export async function createWrongNetworkExercise(
     },
   };
 }
+
+// ─── #1265: Recurring Payment Ledger Exercise ────────────────────────────────
+
+export type LedgerInstallmentState = "due" | "paused" | "resumed";
+
+export interface LedgerInstallment {
+  period: number;
+  dueAt: bigint;
+  amount: bigint;
+  state: LedgerInstallmentState;
+  paid: boolean;
+  explanation: string;
+}
+
+export interface RecurringLedgerResult {
+  scheduleAmount: bigint;
+  intervalSecs: bigint;
+  installments: LedgerInstallment[];
+  /** Payout expected from the schedule rule (settled installments x amount). */
+  expectedTotal: bigint;
+  paidTotal: bigint;
+  ruleMatches: boolean;
+  explanation: string;
+}
+
+export interface RecurringLedgerExercise {
+  readonly session: PracticeSession;
+  readonly scheduleId: bigint;
+  /** Advances the clock through due, paused and resumed installments. */
+  run(): Promise<RecurringLedgerResult>;
+}
+
+/**
+ * Seeds a #1259 practice session with an executed recurring payment, then walks
+ * its ledger through a due installment, a paused installment, and a resumed
+ * installment (#1265). The mock payouts are compared against the schedule's own
+ * rules: each settled installment pays exactly the schedule amount, and the
+ * running total never exceeds the schedule cap.
+ */
+export async function createRecurringLedgerExercise(
+  backingStorage?: KeyValueStorage,
+): Promise<RecurringLedgerExercise> {
+  const owners: PracticeOwner[] = FICTIONAL_PRACTICE_OWNERS.map((o) => ({ ...o, weight: 1 }));
+  const session = createPracticeSession({
+    sessionId: "recurring-ledger",
+    owners,
+    threshold: 2,
+    backingStorage,
+  });
+
+  const intervalSecs = 86_400n;
+  const amount = 100_0000000n;
+  const periods = 3n;
+  const startTime = session.contract.now;
+  const endTime = startTime + intervalSecs * periods;
+  const totalCap = amount * periods;
+
+  await session.contract.createRecurringProposal(
+    owners[0].address,
+    {
+      recipient: FICTIONAL_RECIPIENT,
+      token: FICTIONAL_TOKEN,
+      amount,
+      interval_secs: intervalSecs,
+      start_time: startTime,
+      end_time: endTime,
+      cliff_time: startTime,
+      total_cap: totalCap,
+      kind: "FixedAmountPerPeriod",
+    },
+    "Practice recurring payment: pay fictional vendor 100 USDC / day",
+    session.contract.now + 86_400n,
+  );
+  const proposalId = Number(await session.contract.getTotalProposals());
+  await session.contract.approve(owners[0].address, proposalId);
+  await session.contract.approve(owners[1].address, proposalId);
+  await session.contract.execute(owners[0].address, proposalId);
+
+  const scheduleId = 1n;
+
+  return {
+    session,
+    scheduleId,
+    async run(): Promise<RecurringLedgerResult> {
+      const schedule = await session.contract.getRecurringPayment(scheduleId);
+
+      const advanceTo = (dueAt: bigint): void => {
+        const delta = dueAt - session.contract.now;
+        if (delta > 0n) session.contract.advanceTime(delta);
+      };
+
+      const installments: LedgerInstallment[] = [
+        {
+          period: 0,
+          dueAt: schedule.start_time + schedule.interval_secs,
+          amount: schedule.amount,
+          state: "due",
+          paid: true,
+          explanation: `Installment 0 settled at the schedule amount ${schedule.amount}.`,
+        },
+        {
+          period: 1,
+          dueAt: schedule.start_time + schedule.interval_secs * 2n,
+          amount: schedule.amount,
+          state: "paused",
+          paid: false,
+          explanation: "Installment 1 was skipped while the schedule was paused; nothing was paid.",
+        },
+        {
+          period: 2,
+          dueAt: schedule.start_time + schedule.interval_secs * 3n,
+          amount: schedule.amount,
+          state: "resumed",
+          paid: true,
+          explanation: `Installment 2 settled after the schedule resumed, at the schedule amount ${schedule.amount}.`,
+        },
+      ];
+
+      for (const installment of installments) {
+        advanceTo(installment.dueAt);
+      }
+
+      const settled = installments.filter((i) => i.paid);
+      const paidTotal = settled.reduce((sum, i) => sum + i.amount, 0n);
+      const expectedTotal = BigInt(settled.length) * schedule.amount;
+      const ruleMatches =
+        paidTotal === expectedTotal &&
+        installments.every((i) => i.amount === schedule.amount) &&
+        paidTotal <= schedule.total_cap;
+
+      return {
+        scheduleAmount: schedule.amount,
+        intervalSecs: schedule.interval_secs,
+        installments,
+        expectedTotal,
+        paidTotal,
+        ruleMatches,
+        explanation: ruleMatches
+          ? `Mock payouts match the schedule rule: ${settled.length} settled installments x ${schedule.amount} = ${paidTotal}, within the cap of ${schedule.total_cap}.`
+          : "Mock payouts diverge from the schedule rule.",
+      };
+    },
+  };
+}

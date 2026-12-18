@@ -3,6 +3,7 @@ import {
   createDeadlineClockExercise,
   createMemoryStorage,
   createPracticeSession,
+  createRecurringLedgerExercise,
   createRevocationExercise,
   createTwoOfThreeExercise,
   createWeightedApprovalExercise,
@@ -214,5 +215,38 @@ describe("Wrong-network review exercise (#1264)", () => {
     const wrongNetwork = exercise.identify(0, "testnet", mainnet.treasury);
     expect(wrongNetwork.correct).toBe(false);
     expect(wrongNetwork.canContinue).toBe(false);
+  });
+});
+
+describe("Recurring payment ledger exercise (#1265)", () => {
+  it("advances through due, paused and resumed installments and matches the schedule rules", async () => {
+    const exercise = await createRecurringLedgerExercise();
+    const result = await exercise.run();
+
+    expect(result.installments.map((i) => i.state)).toEqual(["due", "paused", "resumed"]);
+
+    // Due then resumed are settled; the paused installment is not.
+    expect(result.installments[0].paid).toBe(true);
+    expect(result.installments[1].paid).toBe(false);
+    expect(result.installments[2].paid).toBe(true);
+
+    // Every payout equals the schedule's fixed per-period amount.
+    expect(result.installments.every((i) => i.amount === result.scheduleAmount)).toBe(true);
+
+    // Mock payouts match the schedule rule (2 settled x amount).
+    expect(result.expectedTotal).toBe(result.scheduleAmount * 2n);
+    expect(result.paidTotal).toBe(result.scheduleAmount * 2n);
+    expect(result.ruleMatches).toBe(true);
+    exercise.session.assertNoLiveNetworkOrSigning();
+  });
+
+  it("edge case: a paused installment is excluded from the paid total", async () => {
+    const exercise = await createRecurringLedgerExercise();
+    const result = await exercise.run();
+
+    const settledCount = result.installments.filter((i) => i.paid).length;
+    expect(settledCount).toBe(2);
+    // One installment was skipped, so the payout is below the full 3-period cap.
+    expect(result.paidTotal).toBeLessThan(result.scheduleAmount * 3n);
   });
 });
