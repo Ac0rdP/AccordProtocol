@@ -1,6 +1,11 @@
 import { useEffect, useState, useMemo } from "react";
 import type { RecurringSchedule, RecurringScheduleStatus } from "../types/accord";
+import { EmptyState } from "../components/EmptyState";
+import { LoadingState } from "../components/LoadingState";
 import { RecurringPaymentCard } from "../components/RecurringPaymentCard";
+import { RecurringForecastChart } from "../components/RecurringForecastChart";
+import { RecurringCalendar } from "../components/RecurringCalendar";
+import { PageState } from "../components/PageState";
 import {
   getRecurringPaymentsPaged,
   getTotalRecurringPayments,
@@ -81,8 +86,8 @@ function DisbursementTimeline({ schedules }: { schedules: RecurringSchedule[] })
               <div className="flex-1 min-w-0 flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <span className="text-xs text-zinc-400">{entry.dateLabel}</span>
-                  <span className="text-xs text-zinc-600 mx-1.5">·</span>
-                  <span className="text-xs text-zinc-500">Schedule #{entry.scheduleId}</span>
+                  <span className="text-xs text-zinc-400 mx-1.5">·</span>
+                  <span className="text-xs text-zinc-400">Schedule #{entry.scheduleId}</span>
                 </div>
                 <div className="text-xs text-zinc-300 shrink-0">
                   {entry.amount} {entry.token ?? ""}
@@ -92,7 +97,7 @@ function DisbursementTimeline({ schedules }: { schedules: RecurringSchedule[] })
           ))}
         </div>
         {entries.length > 20 && (
-          <p className="text-xs text-zinc-600 mt-2 pl-6">
+          <p className="text-xs text-zinc-400 mt-2 pl-6">
             + {entries.length - 20} more upcoming disbursements
           </p>
         )}
@@ -103,8 +108,16 @@ function DisbursementTimeline({ schedules }: { schedules: RecurringSchedule[] })
 
 export function RecurringPage({
   walletAddress,
+  loading: forcedLoading = false,
+  error = null,
+  onRetry,
 }: {
   walletAddress?: string | null;
+  /** Forces the loading state (used by the page-state matrix tests). */
+  loading?: boolean;
+  /** Forces the error state (used by the page-state matrix tests). */
+  error?: string | null;
+  onRetry?: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<StatusFilter>("all");
   const [schedules, setSchedules] = useState<RecurringSchedule[]>([]);
@@ -112,9 +125,10 @@ export function RecurringPage({
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = true;
+    let cancelled = false;
     setLoading(true);
 
     (async () => {
@@ -131,7 +145,7 @@ export function RecurringPage({
           }
         }
       } catch {
-        // noop
+        if (!cancelled) setLoadError("Could not load recurring schedules.");
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -162,6 +176,21 @@ export function RecurringPage({
 
   const activeSchedules = schedules.filter((s) => s.status === "active");
 
+  if (forcedLoading) {
+    return <PageState status="loading" title="Loading recurring schedules…" />;
+  }
+
+  if (error) {
+    return (
+      <PageState
+        status="error"
+        title="Could not load recurring schedules"
+        description={error}
+        onRetry={onRetry}
+      />
+    );
+  }
+
   return (
     <>
       <div className="flex items-center justify-between mb-4">
@@ -186,25 +215,26 @@ export function RecurringPage({
         </div>
       </div>
 
+      <RecurringForecastChart schedules={schedules} loading={loading} />
+
+      <RecurringCalendar schedules={schedules} loading={loading} error={loadError} />
+
       {!loading && activeSchedules.length > 0 && (
         <DisbursementTimeline schedules={activeSchedules} />
       )}
 
       <div className="space-y-3">
         {loading ? (
-          <>
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 animate-pulse h-32" />
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 animate-pulse h-32" />
-          </>
+          <LoadingState message="Loading schedules…" variant="section" />
         ) : filtered.length === 0 ? (
-          <div className="text-center py-16 text-zinc-500 text-sm">
-            <p className="font-semibold mb-2">No schedules found</p>
-            <p>
-              {activeTab === "all"
+          <EmptyState
+            title="No schedules found"
+            description={
+              activeTab === "all"
                 ? "No recurring schedules have been created yet."
-                : `No ${activeTab} schedules found.`}
-            </p>
-          </div>
+                : `No ${activeTab} schedules found.`
+            }
+          />
         ) : (
           filtered.map((schedule) => (
             <RecurringPaymentCard

@@ -17,3 +17,20 @@
     }
   }
 }
+
+/* Proposal review sheet (#1254): when printing a proposal, print only the sheet. */
+@media print {
+  body:has(.proposal-review-sheet-print) * {
+    visibility: hidden;
+  }
+  .proposal-review-sheet-print,
+  .proposal-review-sheet-print * {
+    visibility: visible;
+  }
+  .proposal-review-sheet-print {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+    background: white;
+  }
+}

@@ -1,19 +1,192 @@
+import { useEffect, useState } from "react";
 import { UserCog } from "lucide-react";
-import type { Owner, Role } from "../types/accord";
+import { Link, useInRouterContext } from "react-router-dom";
+import { StrKey } from "@stellar/stellar-sdk";
+import { getSpendingLimit } from "../lib/contract";
+import { createSpendingLimitProposal } from "../lib/submit";
+import { displayToStroops } from "../lib/soroban";
+import { useOwnerWeights } from "../hooks/useOwnerWeights";
+import { useDelegations } from "../hooks/useDelegations";
+import { DelegateModal } from "../components/DelegateModal";
+import { CreateWeightChangeProposalModal } from "../components/CreateWeightChangeProposalModal";
+import { PageState } from "../components/PageState";
+import { EmptyState } from "../components/EmptyState";
+import { GovernanceHealthWidget } from "../components/GovernanceHealthWidget";
+import { GovernanceScenarioEditor } from "../components/GovernanceScenarioEditor";
+import { EditableOwnerLabel } from "../components/EditableOwnerLabel";
+import {
+  getOpenProposalsForDepartingOwner,
+  getRecurringPaymentsForDepartingOwner,
+} from "../lib/workflows";
+import type { Owner, Proposal, RecurringPayment, Role } from "../types/accord";
+
+function OwnerLink({
+  to,
+  className,
+  children,
+}: {
+  to: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <Link to={to} className={className}>{children}</Link>;
+  }
+  return <a href={to} className={className}>{children}</a>;
+}
+
+const CHART_COLORS = [
+  "bg-emerald-500",
+  "bg-blue-500",
+  "bg-amber-500",
+  "bg-rose-500",
+  "bg-indigo-500",
+  "bg-violet-500",
+  "bg-orange-500",
+  "bg-cyan-500",
+  "bg-fuchsia-500",
+  "bg-teal-500",
+  "bg-purple-500",
+  "bg-pink-500",
+  "bg-lime-500",
+  "bg-red-400",
+  "bg-purple-400",
+  "bg-sky-500",
+  "bg-emerald-400",
+  "bg-amber-400",
+  "bg-rose-400",
+  "bg-indigo-400",
+];
+
+const TOKEN_ADDRESSES: Record<string, string> = {
+  XLM: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+  USDC: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+  EURC: "GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4IQDNC",
+};
+
+const TOKEN_SYMBOLS = ["XLM", "USDC", "EURC"] as const;
+
+type SpendingLimitMap = Record<string, Record<string, bigint>>;
 
 type OwnersPageProps = {
   owners: Owner[];
-  ownerAddresses: string[];
+  /** Defaults to each owner's full on-chain address. */
+  ownerAddresses?: string[];
   threshold: number;
   totalOwners: number;
   onManageRoles: (ownerAddress: string) => void;
+  walletAddress?: string | null;
+  onProposalSubmitted?: () => void;
+  /** Optional overrides so the page-state matrix can force loading/error. */
+  loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
+  /**
+   * Treasury handover (#1240, #1243): open proposals and recurring payment
+   * schedules to check a departing owner's involvement against. Omit to
+   * keep the handover section hidden — existing callers are unaffected.
+   */
+  openProposals?: Proposal[];
+  recurringPayments?: RecurringPayment[];
 };
+
+/**
+ * #1240 / #1243 — read-only summary of a departing owner's open
+ * governance and recurring-payment involvement, for the handover
+ * checklist (#1239). Scoped to whatever proposals/schedules the caller
+ * passes in — this never fetches or submits anything itself.
+ */
+function OwnerHandoverSection({
+  owners,
+  ownerAddresses,
+  openProposals,
+  recurringPayments,
+}: {
+  owners: Owner[];
+  ownerAddresses: string[];
+  openProposals: Proposal[];
+  recurringPayments: RecurringPayment[];
+}) {
+  const [departingAddress, setDepartingAddress] = useState("");
+
+  if (owners.length === 0) return null;
+
+  const involvedProposals = departingAddress
+    ? getOpenProposalsForDepartingOwner(openProposals, departingAddress)
+    : [];
+  const involvedPayments = departingAddress
+    ? getRecurringPaymentsForDepartingOwner(recurringPayments, departingAddress)
+    : [];
+
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-3">
+      <h3 className="text-sm font-semibold text-zinc-200">Owner handover</h3>
+      <p className="text-xs text-zinc-400">
+        Check what a departing owner is still tied up in before starting a handover.
+      </p>
+      <select
+        value={departingAddress}
+        onChange={(e) => setDepartingAddress(e.target.value)}
+        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200"
+      >
+        <option value="">Select a departing owner…</option>
+        {owners.map((owner, idx) => (
+          <option key={owner.address} value={ownerAddresses[idx] ?? owner.address}>
+            {owner.label || owner.address}
+          </option>
+        ))}
+      </select>
+      {departingAddress && (
+        <div className="space-y-3 pt-2 text-sm text-zinc-300">
+          <div>
+            <p className="text-xs uppercase tracking-wide text-zinc-500 mb-1">
+              Open proposals ({involvedProposals.length})
+            </p>
+            {involvedProposals.length === 0 ? (
+              <p className="text-xs text-zinc-500">No open proposals involve this owner.</p>
+            ) : (
+              <ul className="space-y-1">
+                {involvedProposals.map(({ proposal, involvement }) => (
+                  <li key={proposal.id} className="flex items-center justify-between">
+                    <span>#{proposal.id} — {proposal.description || proposal.kind}</span>
+                    <span className="text-xs text-zinc-500">{involvement}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div>
+            <p className="text-xs uppercase tracking-wide text-zinc-500 mb-1">
+              Recurring payments ({involvedPayments.length})
+            </p>
+            {involvedPayments.length === 0 ? (
+              <p className="text-xs text-zinc-500">No recurring schedules involve this owner.</p>
+            ) : (
+              <ul className="space-y-1">
+                {involvedPayments.map(({ schedule, involvement }) => (
+                  <li key={schedule.id} className="flex items-center justify-between">
+                    <span>#{schedule.id} — {schedule.amount} {schedule.token}</span>
+                    <span className="text-xs text-zinc-500">{involvement}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 const ROLE_STYLES: Record<Role, string> = {
   Owner: "border-emerald-500/20 bg-emerald-500/10 text-emerald-300",
   Viewer: "border-sky-500/20 bg-sky-500/10 text-sky-300",
   Guardian: "border-amber-500/20 bg-amber-500/10 text-amber-300",
   SpendingLimit: "border-violet-500/20 bg-violet-500/10 text-violet-300",
+  Proposer: "border-cyan-500/20 bg-cyan-500/10 text-cyan-300",
+  Approver: "border-rose-500/20 bg-rose-500/10 text-rose-300",
+  Executor: "border-orange-500/20 bg-orange-500/10 text-orange-300",
 };
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -21,6 +194,9 @@ const ROLE_LABELS: Record<Role, string> = {
   Viewer: "Viewer",
   Guardian: "Guardian",
   SpendingLimit: "Spending Limit",
+  Proposer: "Proposer",
+  Approver: "Approver",
+  Executor: "Executor",
 };
 
 function RoleBadge({ role }: { role: Role }) {
@@ -35,23 +211,26 @@ function RoleBadge({ role }: { role: Role }) {
 
 export function OwnersPage({
   owners,
-  ownerAddresses,
+  ownerAddresses = owners.map((owner) => owner.fullAddress || owner.address),
   threshold,
   totalOwners,
   onManageRoles,
+  walletAddress = null,
+  onProposalSubmitted = () => {},
+  loading = false,
+  error = null,
+  onRetry,
+  openProposals = [],
+  recurringPayments = [],
 }: OwnersPageProps) {
   const {
-    weights,
-    totalWeight,
+    weights: liveWeights,
+    totalWeight: liveTotal,
     loading: weightsLoading,
-    error: weightsError,
   } = useOwnerWeights(ownerAddresses);
-  const {
-    delegations,
-    loading: delegationsLoading,
-    refetch: refetchDelegations,
-  } = useDelegations(ownerAddresses);
+  const { refetch: refetchDelegations } = useDelegations(ownerAddresses);
   const [delegateModalOpen, setDelegateModalOpen] = useState(false);
+  const [weightModalOwner, setWeightModalOwner] = useState<string | null>(null);
   const [, setSpendingLimits] = useState<SpendingLimitMap>({});
   const [, setLimitsLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -68,10 +247,6 @@ export function OwnersPage({
   });
   const [slSubmitting, setSlSubmitting] = useState(false);
   const [slError, setSlError] = useState<string | null>(null);
-
-  // Derived state for weight display
-  const ownerWeightsLoading = weightsLoading;
-  const weightsUnavailable = !weightsLoading && !!weightsError;
 
   // Load spending limits for all owners and tokens
   useEffect(() => {
@@ -100,20 +275,34 @@ export function OwnersPage({
     };
   }, [ownerAddresses]);
 
-  const visibleOwners = owners
-    .map((owner, idx) => {
-      const fullAddress = ownerAddresses[idx] ?? owner.address;
-      const weight = weights[fullAddress] ?? (weightsLoading ? null : 1);
-      const percentage = totalWeight > 0 && weight !== null
-        ? (weight / totalWeight) * 100
-        : 0;
-      const outgoing = delegations.find((d) => d.delegator === fullAddress) ?? null;
-      const incoming = delegations.filter((d) => d.delegate === fullAddress);
-      const effectiveWeight = weight === null
-        ? null
-        : weight - (outgoing?.weight ?? 0) + incoming.reduce((sum, d) => sum + d.weight, 0);
-      return { ...owner, fullAddress, weight, percentage, outgoing, incoming, effectiveWeight };
-    });
+  // Fall back to each owner's own `weight` field when the live contract
+  // query has nothing yet (e.g. not mocked in tests, or still loading).
+  const fallbackWeights: Record<string, number> = {};
+  let fallbackTotal = 0;
+  for (const o of owners) {
+    const w = typeof o.weight === "number" ? o.weight : 1;
+    fallbackWeights[o.fullAddress] = w;
+    fallbackTotal += w;
+  }
+
+  const weights =
+    Object.keys(liveWeights).length > 0 ? liveWeights : fallbackWeights;
+  const totalWeight = liveTotal > 0 ? liveTotal : fallbackTotal;
+
+  if (loading) {
+    return <PageState status="loading" title="Loading owners…" />;
+  }
+
+  if (error) {
+    return (
+      <PageState
+        status="error"
+        title="Could not load owners"
+        description={error}
+        onRetry={onRetry}
+      />
+    );
+  }
 
   async function handleCreateSpendingLimit() {
     if (!walletAddress) {
@@ -178,18 +367,129 @@ export function OwnersPage({
       <div className="mb-8">
         <h1 className="mb-2 text-2xl font-semibold">Multisig Owners</h1>
         <p className="text-sm text-zinc-400">
-          Requires {threshold} of {totalOwners} signers
+          Requires {threshold} of {totalWeight} voting weight
         </p>
       </div>
 
-      {/* Owners list */}
-      {owners.length === 0 ? (
-        <div className="py-12 text-center">
-          <p className="text-sm text-zinc-600">No owners found.</p>
+      {owners.length > 0 && (
+        <GovernanceHealthWidget
+          weights={weights}
+          totalWeight={totalWeight}
+          threshold={threshold}
+          totalOwners={totalOwners}
+          loading={weightsLoading && Object.keys(weights).length === 0}
+        />
+      )}
+
+      {owners.length > 0 && (
+        <GovernanceScenarioEditor
+          members={owners.map((owner) => ({
+            address: owner.fullAddress || owner.address,
+            weight: typeof owner.weight === "number" ? owner.weight : 1,
+            roles: owner.roles,
+          }))}
+          threshold={threshold}
+        />
+      )}
+
+      {owners.length > 0 && (
+        <div
+          data-testid="weight-distribution-chart"
+          className="mb-8 bg-zinc-900 border border-zinc-800 rounded-xl p-5"
+        >
+          <h2 className="text-sm font-medium text-zinc-400 mb-3">
+            Voting Weight Distribution
+          </h2>
+          {weightsLoading ? (
+            <div className="h-6 bg-zinc-800 animate-pulse rounded-lg w-full" />
+          ) : ownerAddresses.length === 0 ? (
+            <div className="h-6 bg-zinc-850 rounded-lg flex items-center justify-center text-xs text-zinc-500">
+              No voting power registered.
+            </div>
+          ) : (
+            <div>
+              <div
+                role="region"
+                aria-label={`Voting weight distribution across ${ownerAddresses.length} owners, total weight ${totalWeight}`}
+                className="flex h-6 rounded-lg overflow-hidden border border-zinc-800 bg-zinc-950 w-full mb-3"
+              >
+                {ownerAddresses.map((addr, idx) => {
+                  const weight = weights[addr] ?? 1;
+                  const pct = totalWeight > 0 ? (weight / totalWeight) * 100 : 0;
+                  const ownerInfo = owners.find((o) => o.fullAddress === addr) || {
+                    label: `Signer ${idx + 1}`,
+                    address: addr,
+                    fullAddress: addr,
+                  };
+                  const labelText = `${ownerInfo.label} (${addr.slice(0, 6)}...${addr.slice(-4)})`;
+                  const titleStr = `${labelText}: weight ${weight} (${pct.toFixed(1)}%)`;
+
+                  if (pct <= 0) return null;
+
+                  return (
+                    <div
+                      key={addr}
+                      title={titleStr}
+                      style={{ width: `${pct}%` }}
+                      className={`${CHART_COLORS[idx % CHART_COLORS.length]} h-full transition-all duration-300 relative group cursor-pointer hover:brightness-110`}
+                      tabIndex={0}
+                      role="img"
+                      aria-label={titleStr}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                        }
+                      }}
+                    />
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-2 mt-2">
+                {ownerAddresses.map((addr, idx) => {
+                  const weight = weights[addr] ?? 1;
+                  const pct = totalWeight > 0 ? (weight / totalWeight) * 100 : 0;
+                  const ownerInfo = owners.find((o) => o.fullAddress === addr) || {
+                    label: `Signer ${idx + 1}`,
+                    address: addr,
+                    fullAddress: addr,
+                  };
+                  const legendLabel = `${ownerInfo.label} ${addr.slice(0, 6)}…${addr.slice(-4)}: ${weight} weight (${pct.toFixed(0)}%)`;
+                  return (
+                    <div
+                      key={addr}
+                      className="flex items-center gap-1.5 text-xs text-zinc-400"
+                      aria-label={legendLabel}
+                    >
+                      <span
+                        aria-hidden
+                        className={`w-2.5 h-2.5 rounded-full ${CHART_COLORS[idx % CHART_COLORS.length]}`}
+                      />
+                      <span className="font-medium text-zinc-300">
+                        {ownerInfo.label}
+                      </span>
+                      <span className="font-mono text-zinc-500">
+                        ({addr.slice(0, 6)}…{addr.slice(-4)})
+                      </span>
+                      <span className="font-medium text-zinc-300">
+                        ({weight} w, {pct.toFixed(0)}%)
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
+      )}
+
+      {owners.length === 0 ? (
+        <EmptyState
+          title="No owners found"
+          description="Owners will appear here once the multisig is initialized."
+        />
       ) : (
-        <div className="bg-zinc-900 border border-zinc-800 rounded-xl divide-y divide-zinc-800 mb-8">
-          {visibleOwners.map((owner) => (
+        <div className="bg-zinc-900 border border-zinc-800 rounded-xl divide-y divide-zinc-800">
+          {owners.map((owner) => (
             <div
               key={owner.fullAddress}
               className="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between"
@@ -200,19 +500,34 @@ export function OwnersPage({
                 </div>
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <p className="text-sm text-zinc-300">{owner.label}</p>
+                    <EditableOwnerLabel
+                      address={owner.fullAddress}
+                      label={owner.label}
+                      onSaved={onProposalSubmitted}
+                      className="text-sm text-zinc-300 font-medium"
+                    />
                     {typeof owner.weight === "number" && (
                       <span className="rounded-md border border-zinc-800 px-2 py-0.5 text-xs text-zinc-400">
                         Weight {owner.weight}
                       </span>
                     )}
                   </div>
-                  <p className="font-mono text-xs text-zinc-500">{owner.address}</p>
-                  <div className="mt-2 flex flex-wrap gap-1.5" aria-label={`${owner.label} roles`}>
+                  <OwnerLink
+                    to={`/app/owners/${encodeURIComponent(owner.fullAddress)}`}
+                    className="font-mono text-xs text-zinc-400 hover:text-zinc-300 transition-colors block"
+                  >
+                    {owner.address}
+                  </OwnerLink>
+                  <div
+                    className="mt-2 flex flex-wrap gap-1.5"
+                    aria-label={`${owner.label} roles`}
+                  >
                     {owner.roles.length > 0 ? (
-                      owner.roles.map((role) => <RoleBadge key={role} role={role} />)
+                      owner.roles.map((role) => (
+                        <RoleBadge key={role} role={role} />
+                      ))
                     ) : (
-                      <span className="rounded-md border border-zinc-800 px-2 py-0.5 text-xs text-zinc-500">
+                      <span className="rounded-md border border-zinc-800 px-2 py-0.5 text-xs text-zinc-400">
                         No roles
                       </span>
                     )}
@@ -220,14 +535,33 @@ export function OwnersPage({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => onManageRoles(owner.fullAddress)}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-sm font-medium text-zinc-300 transition-colors hover:bg-zinc-700 focus:outline-none focus:ring-2 focus:ring-zinc-400 sm:self-center"
-              >
-                <UserCog size={14} />
-                Manage Roles
-              </button>
+              <div className="flex items-center gap-2 sm:self-center">
+                <button
+                  type="button"
+                  onClick={() => setWeightModalOwner(owner.fullAddress)}
+                  className="inline-flex items-center justify-center rounded-lg border border-zinc-700 px-3 py-1.5 text-sm font-medium text-zinc-300 transition-colors hover:bg-zinc-700 focus:outline-none focus:ring-2 focus:ring-zinc-400"
+                >
+                  Change Weight
+                </button>
+                {walletAddress === owner.fullAddress && (
+                  <button
+                    type="button"
+                    onClick={() => setDelegateModalOpen(true)}
+                    aria-label={`Delegate ${owner.label} voting weight`}
+                    className="inline-flex items-center justify-center rounded-lg border border-zinc-700 px-3 py-1.5 text-sm font-medium text-zinc-300 transition-colors hover:bg-zinc-700 focus:outline-none focus:ring-2 focus:ring-zinc-400"
+                  >
+                    Delegate
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onManageRoles(owner.fullAddress)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-sm font-medium text-zinc-300 transition-colors hover:bg-zinc-700 focus:outline-none focus:ring-2 focus:ring-zinc-400"
+                >
+                  <UserCog size={14} />
+                  Manage Roles
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -243,9 +577,7 @@ export function OwnersPage({
             aria-expanded={showForm}
             aria-controls="spending-limit-form"
             aria-label={
-              showForm
-                ? "Close spending limit form"
-                : "Open spending limit form"
+              showForm ? "Cancel spending limit form" : "Set Spending Limit"
             }
             className="text-sm bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-3 py-1.5 rounded-lg transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
           >
@@ -378,7 +710,7 @@ export function OwnersPage({
               onClick={handleCreateSpendingLimit}
               aria-label="Create spending limit proposal"
               disabled={slSubmitting || !walletAddress}
-              className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white py-2.5 rounded-lg font-medium transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+              className="w-full bg-emerald-700 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white py-2.5 rounded-lg font-medium transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
             >
               {slSubmitting ? "Submitting…" : "Create Spending Limit Proposal"}
             </button>
@@ -386,12 +718,31 @@ export function OwnersPage({
         )}
 
         {!showForm && (
-          <p className="text-xs text-zinc-500">
+          <p className="text-xs text-zinc-400">
             Configure per-owner spending limits for specific tokens. All changes
             require multisig approval.
           </p>
         )}
       </div>
+
+      <OwnerHandoverSection
+        owners={owners}
+        ownerAddresses={ownerAddresses}
+        openProposals={openProposals}
+        recurringPayments={recurringPayments}
+      />
+
+      {weightModalOwner && (
+        <CreateWeightChangeProposalModal
+          walletAddress={walletAddress}
+          initialOwnerAddress={weightModalOwner}
+          onClose={() => setWeightModalOwner(null)}
+          onSubmitted={() => {
+            setWeightModalOwner(null);
+            onProposalSubmitted();
+          }}
+        />
+      )}
 
       {delegateModalOpen && walletAddress && (
         <DelegateModal
@@ -408,16 +759,6 @@ export function OwnersPage({
             refetchDelegations();
             onProposalSubmitted();
           }}
-        />
-      )}
-
-      {roleModalOwner && (
-        <RoleModal
-          isOpen={!!roleModalOwner}
-          targetAddress={roleModalOwner.address}
-          targetLabel={roleModalOwner.label}
-          currentRoles={["Owner", "Approver"]}
-          onClose={() => setRoleModalOwner(null)}
         />
       )}
     </>
