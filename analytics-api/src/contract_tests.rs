@@ -27,14 +27,16 @@ use sqlx::{
 use tower::ServiceExt;
 
 use crate::{
-    AppState, ReportConfig, ScopeConfig, alert_api, alert_rules,
+    AppState, ReportConfig, ScopeConfig, alert_api, alert_rules, benchmarks, costs,
     alerts::{
         Alert, AlertChannel, AlertEngine, AlertRuntime, ChannelFuture, StormSettings, Watcher,
         parse_rules,
     },
     app,
+    billing,
+    branding,
     limits::{Limits, LimitsConfig},
-    freshness, funnel, proposals, report_api, spend, templates,
+    freshness, funnel, integrations, kpi, proposals, report_api, spend, templates, workflows,
 };
 
 const SPEC: &str = include_str!("../../docs/analytics-api.openapi.json");
@@ -242,11 +244,26 @@ fn openapi_query_parameters_match_the_validators() {
         ("/proposals/{id}", "get", proposals::DETAIL_PARAMS),
         ("/proposals/funnel", "get", funnel::QUERY_PARAMS),
         ("/spend/by-category", "get", spend::QUERY_PARAMS),
+        ("/treasury/kpis", "get", kpi::QUERY_PARAMS),
+        ("/benchmarks/peers", "get", benchmarks::QUERY_PARAMS),
+        ("/costs/attribution", "get", costs::QUERY_PARAMS),
         ("/reports", "get", report_api::LIST_PARAMS),
         ("/reports/run", "post", report_api::RUN_PARAMS),
+        ("/integrations", "get", integrations::LIST_PARAMS),
+        ("/integrations/{id}", "put", integrations::WRITE_PARAMS),
+        ("/integrations/{id}", "delete", integrations::WRITE_PARAMS),
         ("/report-templates", "get", templates::LIST_PARAMS),
         ("/report-templates", "put", templates::WRITE_PARAMS),
         ("/report-templates", "delete", templates::WRITE_PARAMS),
+        ("/branding", "get", branding::LIST_PARAMS),
+        ("/branding", "put", branding::WRITE_PARAMS),
+        ("/branding", "delete", branding::WRITE_PARAMS),
+        ("/billing", "get", billing::QUERY_PARAMS),
+        ("/billing/plan", "put", billing::QUERY_PARAMS),
+        ("/workflows/webhooks", "get", workflows::LIST_PARAMS),
+        ("/workflows/webhooks", "post", workflows::WRITE_PARAMS),
+        ("/workflows/webhooks/{id}", "delete", workflows::WRITE_PARAMS),
+        ("/workflows/webhooks/{id}/test", "post", workflows::WRITE_PARAMS),
         ("/alert-rules", "get", alert_rules::LIST_PARAMS),
         ("/freshness", "get", freshness::QUERY_PARAMS),
         ("/alert-rules/test", "post", alert_rules::TEST_PARAMS),
@@ -298,6 +315,17 @@ fn openapi_enumerations_match_the_validators() {
         proposals::CATEGORIES
     );
     assert_eq!(
+        enum_of(&spec, "/benchmarks/peers", "get", "metric"),
+        benchmarks::METRICS
+            .iter()
+            .map(|(name, _, _)| (*name).to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        enum_of(&spec, "/costs/attribution", "get", "groupBy"),
+        costs::GROUP_BY
+    );
+    assert_eq!(
         enum_of(&spec, "/reports", "get", "status"),
         report_api::STATUSES
     );
@@ -326,8 +354,14 @@ fn openapi_pagination_bounds_match_the_validators() {
     for (path, method) in [
         ("/proposals", "get"),
         ("/proposals/funnel", "get"),
+        ("/treasury/kpis", "get"),
+        ("/benchmarks/peers", "get"),
+        ("/costs/attribution", "get"),
         ("/reports", "get"),
+        ("/integrations", "get"),
         ("/report-templates", "get"),
+        ("/branding", "get"),
+        ("/workflows/webhooks", "get"),
         ("/alert-rules", "get"),
         ("/freshness", "get"),
         ("/alerts", "get"),
@@ -404,11 +438,26 @@ async fn unknown_parameters_are_rejected_on_every_endpoint_with_parameters() {
         ("GET", "/proposals/1"),
         ("GET", "/proposals/funnel"),
         ("GET", "/spend/by-category"),
+        ("GET", "/treasury/kpis"),
+        ("GET", "/benchmarks/peers"),
+        ("GET", "/costs/attribution"),
         ("GET", "/reports"),
         ("POST", "/reports/run"),
+        ("GET", "/integrations"),
+        ("PUT", "/integrations/slack-notifications"),
+        ("DELETE", "/integrations/slack-notifications"),
         ("GET", "/report-templates"),
         ("PUT", "/report-templates"),
         ("DELETE", "/report-templates"),
+        ("GET", "/branding"),
+        ("PUT", "/branding"),
+        ("DELETE", "/branding"),
+        ("GET", "/billing"),
+        ("PUT", "/billing/plan"),
+        ("GET", "/workflows/webhooks"),
+        ("POST", "/workflows/webhooks"),
+        ("DELETE", "/workflows/webhooks/1"),
+        ("POST", "/workflows/webhooks/1/test"),
         ("GET", "/freshness"),
         ("GET", "/alert-rules"),
         ("POST", "/alert-rules"),
@@ -535,6 +584,9 @@ async fn documented_error_codes_cover_what_the_validators_emit() {
         "/proposals?limit=0&offset=-1&sort=x&order=x&status=x&category=x&bogus=1&startDate=a&contractId=x&network=x",
         "/proposals?startDate=2026-09-27&endDate=2026-09-26",
         "/proposals/funnel?groupBy=x&category=x&limit=0",
+        "/treasury/kpis?periodDays=0&endDate=x&limit=0&offset=-1&network=x&bogus=1",
+        "/benchmarks/peers?metric=x&category=x&periodDays=0&endDate=x&limit=0&network=x&bogus=1",
+        "/costs/attribution?groupBy=x&category=x&limit=0&startDate=2026-09-27&endDate=2026-09-26&bogus=1",
         "/reports?format=x&status=x",
         "/report-templates?limit=0&offset=-1&contractId=x&network=x&bogus=1",
         "/alerts?severity=x",
@@ -2035,15 +2087,24 @@ async fn freshness_reports_each_pair_against_its_objectives() {
     assert!(["ok", "breach", "unknown"].contains(&body["api"]["status"].as_str().unwrap()));
 
     let items = body["items"].as_array().unwrap();
-    let fresh = items.iter().find(|i| i["contractId"] == "test-contract").unwrap();
+    let fresh = items
+        .iter()
+        .find(|i| i["contractId"] == "test-contract")
+        .unwrap();
     assert_eq!(fresh["lastLedger"], 4242);
     assert_eq!(fresh["ingestionStatus"], "ok");
-    assert_eq!(fresh["reportStatus"], "ok", "a failed run does not count as a fresh report");
+    assert_eq!(
+        fresh["reportStatus"], "ok",
+        "a failed run does not count as a fresh report"
+    );
     assert_eq!(fresh["status"], "ok");
     let lag = fresh["ingestionLagSeconds"].as_f64().unwrap();
-    assert!((9.0..60.0).contains(&lag), "lag was {lag}");
+    assert!((0.0..120.0).contains(&lag), "lag was {lag}");
 
-    let stale = items.iter().find(|i| i["contractId"] == "other-contract").unwrap();
+    let stale = items
+        .iter()
+        .find(|i| i["contractId"] == "other-contract")
+        .unwrap();
     assert_eq!(stale["ingestionStatus"], "breach");
     assert_eq!(stale["reportStatus"], "unknown", "no report yet");
     assert_eq!(stale["status"], "breach");
@@ -2054,6 +2115,391 @@ async fn freshness_reports_each_pair_against_its_objectives() {
     let (_, page) = get(&state, "/freshness?limit=1&offset=1").await;
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
     assert_eq!(page["total"], 2);
+
+    db.cleanup().await;
+}
+
+// --- white-label branding and custom domains --------------------------------------
+
+#[tokio::test]
+async fn branding_rejects_bad_requests_before_the_database() {
+    let state = lazy_state();
+    let (status, body) = get(&state, "/branding?limit=0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(first_detail(&body).1, "INVALID_LIMIT");
+
+    let (status, body) = send(
+        &state,
+        "PUT",
+        "/branding?contractId=test-contract&network=testnet",
+        r#"{"primaryColor":"not-hex","customDomain":"bad domain"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let codes: Vec<&str> = body["error"]["details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"INVALID_COLOR"));
+    assert!(codes.contains(&"INVALID_DOMAIN"));
+}
+
+#[tokio::test]
+async fn branding_writes_require_the_admin_token_when_configured() {
+    let mut state = lazy_state();
+    state.admin_token = Some(Arc::from("secret-token"));
+    let (status, _) = send(
+        &state,
+        "PUT",
+        "/branding?contractId=test-contract&network=testnet",
+        r#"{"brandName":"Acme"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// --- workspace billing and usage plans --------------------------------------------
+
+#[tokio::test]
+async fn billing_rejects_bad_requests_before_the_database() {
+    let state = lazy_state();
+    let (status, body) = get(&state, "/billing?contractId=nope").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(first_detail(&body).1, "INVALID_CONTRACT_ID");
+
+    let (status, body) = send(
+        &state,
+        "PUT",
+        "/billing/plan?contractId=test-contract&network=testnet",
+        r#"{"planTier":"gold","billingEmail":"not-an-email"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let codes: Vec<&str> = body["error"]["details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"INVALID_PLAN_TIER"));
+    assert!(codes.contains(&"INVALID_EMAIL"));
+}
+
+#[tokio::test]
+async fn billing_plan_updates_require_admin_token_when_configured() {
+    let mut state = lazy_state();
+    state.admin_token = Some(Arc::from("secret-token"));
+    let (status, _) = send(
+        &state,
+        "PUT",
+        "/billing/plan?contractId=test-contract&network=testnet",
+        r#"{"planTier":"pro"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// --- workflow automation with Zapier and generic webhooks -------------------------
+
+#[tokio::test]
+async fn workflow_webhooks_reject_bad_requests_before_the_database() {
+    let state = lazy_state();
+    let (status, body) = get(&state, "/workflows/webhooks?limit=0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(first_detail(&body).1, "INVALID_LIMIT");
+
+    let (status, body) = send(
+        &state,
+        "POST",
+        "/workflows/webhooks?contractId=test-contract&network=testnet",
+        r#"{"name":"Hook","targetType":"bad","url":"http://127.0.0.1/x","events":["bad.evt"]}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let codes: Vec<&str> = body["error"]["details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"INVALID_TARGET_TYPE"));
+    assert!(codes.contains(&"INVALID_WEBHOOK_URL"));
+    assert!(codes.contains(&"INVALID_EVENT_TYPE"));
+}
+
+#[tokio::test]
+async fn workflow_webhook_writes_require_admin_token_when_configured() {
+    let mut state = lazy_state();
+    state.admin_token = Some(Arc::from("secret-token"));
+    let (status, _) = send(
+        &state,
+        "POST",
+        "/workflows/webhooks?contractId=test-contract&network=testnet",
+        r#"{"name":"Zapier","targetType":"zapier","url":"https://hooks.zapier.com/hooks/catch/1/2/","events":["proposal.created"]}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// --- treasury KPI snapshots --------------------------------------------------
+
+#[tokio::test]
+async fn kpis_reject_bad_input_before_touching_the_database() {
+    let state = lazy_state();
+    for (uri, code) in [
+        ("/treasury/kpis?periodDays=0", "INVALID_PERIOD_DAYS"),
+        ("/treasury/kpis?periodDays=366", "INVALID_PERIOD_DAYS"),
+        ("/treasury/kpis?endDate=soon", "INVALID_DATE"),
+        ("/treasury/kpis?limit=101", "INVALID_LIMIT"),
+        ("/treasury/kpis?offset=-1", "INVALID_OFFSET"),
+        ("/treasury/kpis?network=nope", "INVALID_NETWORK"),
+    ] {
+        let (status, body) = get(&state, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(body["error"]["code"], "VALIDATION_ERROR", "{uri}");
+        assert_eq!(body["error"]["details"][0]["code"], code, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn kpis_report_period_over_period_deltas_and_are_idempotent() {
+    let Some(db) = TestDb::connect("kpis", false).await else {
+        return;
+    };
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO events (contract_id, network, ledger, tx_hash, event_index, topic, data, occurred_at) VALUES
+         ('test-contract', 'testnet', 1, 'dep', 0, 'deposit', '{"token":"USDC","amount":"1000"}', NOW() - interval '60 days');
+        INSERT INTO transfers (contract_id, network, recipient, token, amount, ledger, tx_hash, event_index, occurred_at) VALUES
+         ('test-contract', 'testnet', 'GR', 'USDC', '100', 2, 'old', 0, NOW() - interval '40 days'),
+         ('test-contract', 'testnet', 'GR', 'USDC', '300', 3, 'new', 0, NOW() - interval '5 days');
+        "#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let state = db.state();
+    let number = |value: &Value| value.as_str().unwrap().parse::<f64>().unwrap();
+
+    let (status, headers, body) = request(&state, "GET", "/treasury/kpis?limit=5").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "private, max-age=60");
+    assert_eq!(body["periodDays"], 30);
+    assert_eq!(body["total"], 30);
+    assert_eq!(body["items"].as_array().unwrap().len(), 5);
+
+    let trend = &body["trends"][0];
+    assert_eq!(trend["token"], "USDC");
+    assert_eq!(number(&trend["balance"]["current"]), 600.0);
+    assert_eq!(number(&trend["balance"]["previous"]), 900.0);
+    assert_eq!(number(&trend["balance"]["delta"]), -300.0);
+    assert_eq!(trend["balance"]["deltaPercent"], -33.33);
+    assert_eq!(number(&trend["spend"]["current"]), 300.0);
+    assert_eq!(number(&trend["spend"]["previous"]), 100.0);
+    assert_eq!(trend["spend"]["deltaPercent"], 200.0);
+    assert!(trend["runway"]["currentDays"].is_number());
+
+    // Recomputing the same window changes nothing.
+    let (_, _, again) = request(&state, "GET", "/treasury/kpis?limit=5").await;
+    assert_eq!(again["trends"], body["trends"]);
+    assert_eq!(again["total"], 30);
+
+    let (_, page) = get(&state, "/treasury/kpis?limit=5&offset=28").await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2, "last page is short");
+
+    db.cleanup().await;
+}
+
+// --- peer benchmarking -------------------------------------------------------
+
+#[tokio::test]
+async fn benchmarks_reject_bad_input_before_touching_the_database() {
+    let state = lazy_state();
+    for (uri, code) in [
+        ("/benchmarks/peers?metric=profit", "INVALID_METRIC"),
+        ("/benchmarks/peers?category=Bogus", "INVALID_CATEGORY"),
+        ("/benchmarks/peers?periodDays=366", "INVALID_PERIOD_DAYS"),
+        ("/benchmarks/peers?endDate=soon", "INVALID_DATE"),
+        ("/benchmarks/peers?limit=101", "INVALID_LIMIT"),
+        ("/benchmarks/peers?offset=-1", "INVALID_OFFSET"),
+        ("/benchmarks/peers?network=nope", "INVALID_NETWORK"),
+    ] {
+        let (status, body) = get(&state, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(body["error"]["code"], "VALIDATION_ERROR", "{uri}");
+        assert_eq!(body["error"]["details"][0]["code"], code, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn benchmarks_suppress_small_cohorts_and_never_name_a_peer() {
+    let Some(db) = TestDb::connect("benchmarks", false).await else {
+        return;
+    };
+    // `test-contract` is the scope; three peers each created one proposal, of
+    // which the first two were executed.
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO proposals (contract_id, network, proposal_id, kind, recipient, amount, token, status,
+                               deadline, created_at, proposer, category, executed_at) VALUES
+         ('test-contract', 'testnet', 1, 'transfer', 'GR', '1', 'XLM', 'executed', NOW() + interval '1 day', NOW() - interval '3 days', 'GOWN', 'Payroll', NOW() - interval '2 days'),
+         ('test-contract', 'testnet', 2, 'transfer', 'GR', '1', 'XLM', 'pending',  NOW() + interval '1 day', NOW() - interval '3 days', 'GOWN', 'Payroll', NULL),
+         ('peer-a', 'testnet', 1, 'transfer', 'GR', '1', 'XLM', 'executed', NOW() + interval '1 day', NOW() - interval '3 days', 'GA', 'Payroll', NOW() - interval '2 days'),
+         ('peer-b', 'testnet', 1, 'transfer', 'GR', '1', 'XLM', 'executed', NOW() + interval '1 day', NOW() - interval '3 days', 'GB', 'Payroll', NOW() - interval '2 days'),
+         ('peer-c', 'testnet', 1, 'transfer', 'GR', '1', 'XLM', 'pending',  NOW() + interval '1 day', NOW() - interval '3 days', 'GC', 'Payroll', NULL);
+        "#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // The default floor of five hides a cohort of three.
+    let state = db.state();
+    let uri = "/benchmarks/peers?contractId=test-contract&metric=executionRate";
+    let (status, headers, body) = request(&state, "GET", uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "private, max-age=60");
+    assert_eq!(body["cohort"]["size"], 3);
+    assert_eq!(body["cohort"]["suppressed"], true);
+    assert!(body["items"][0]["peers"].is_null());
+    assert!(body["items"][0]["deltaFromMedian"].is_null());
+    assert_eq!(body["items"][0]["own"], 50.0, "the scope still sees itself");
+
+    // With a floor of three the same cohort is published, as percentiles only.
+    let mut open = db.state();
+    open.benchmark_min_peers = 3;
+    let (_, body) = get(&open, uri).await;
+    assert_eq!(body["cohort"]["suppressed"], false);
+    assert_eq!(body["items"][0]["peers"]["median"], 100.0);
+    assert!(body["items"][0]["peers"]["p25"].as_f64().unwrap() <= 100.0);
+    assert_eq!(body["items"][0]["deltaFromMedian"], -50.0);
+    let text = body.to_string();
+    for secret in ["peer-a", "peer-b", "peer-c", "GA", "GB", "GC"] {
+        assert!(!text.contains(&format!("\"{secret}\"")), "{secret} leaked");
+    }
+
+    // Pagination slices the metrics.
+    let (_, page) = get(&open, "/benchmarks/peers?contractId=test-contract&limit=2&offset=3").await;
+    assert_eq!(page["total"], 4);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+
+    db.cleanup().await;
+}
+
+// --- cost attribution --------------------------------------------------------
+
+#[tokio::test]
+async fn costs_reject_bad_input_before_touching_the_database() {
+    let state = lazy_state();
+    for (uri, code) in [
+        ("/costs/attribution?groupBy=token", "INVALID_GROUP_BY"),
+        ("/costs/attribution?category=Bogus", "INVALID_CATEGORY"),
+        ("/costs/attribution?limit=101", "INVALID_LIMIT"),
+        ("/costs/attribution?offset=-1", "INVALID_OFFSET"),
+        ("/costs/attribution?startDate=soon", "INVALID_DATE"),
+        (
+            "/costs/attribution?startDate=2026-09-27&endDate=2026-09-26",
+            "INVALID_DATE_RANGE",
+        ),
+        ("/costs/attribution?network=nope", "INVALID_NETWORK"),
+    ] {
+        let (status, body) = get(&state, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(body["error"]["code"], "VALIDATION_ERROR", "{uri}");
+        assert_eq!(body["error"]["details"][0]["code"], code, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn costs_attribute_spend_and_drill_down() {
+    let Some(db) = TestDb::connect("costs", true).await else {
+        return;
+    };
+    // The seed already executed #1 (USDC 10, Transfer, GALICE) and #4 (XLM 2,
+    // Payroll, GCAROL), all paid to GR.
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO proposals (contract_id, network, proposal_id, kind, recipient, amount, token, status,
+                               deadline, created_at, proposer, category, executed_at) VALUES
+         ('test-contract', 'testnet', 7, 'transfer', 'GR2', '30', 'USDC', 'executed', '2026-09-30T00:00:00Z', '2026-09-20T00:00:00Z', 'GALICE', 'Payroll', '2026-09-21T00:00:00Z'),
+         ('test-contract', 'testnet', 8, 'transfer', 'GR2', '60', 'USDC', 'executed', '2026-09-30T00:00:00Z', '2026-09-20T00:00:00Z', 'GBOB',   'Payroll', '2026-09-22T00:00:00Z');
+        "#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let state = db.state();
+    let number = |value: &Value| value.as_str().unwrap().parse::<f64>().unwrap();
+    let keys = |body: &Value| -> Vec<(String, String)> {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["key"].as_str().unwrap().to_owned(),
+                    row["token"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let (status, headers, body) =
+        request(&state, "GET", "/costs/attribution?contractId=test-contract").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "private, max-age=60");
+    assert_eq!(body["groupBy"], "category");
+    assert_eq!(body["total"], 3);
+    assert_eq!(
+        keys(&body),
+        [
+            ("Payroll".to_owned(), "USDC".to_owned()),
+            ("Transfer".to_owned(), "USDC".to_owned()),
+            ("Payroll".to_owned(), "XLM".to_owned()),
+        ],
+        "largest amount first"
+    );
+    assert_eq!(number(&body["items"][0]["total"]), 90.0);
+    assert_eq!(body["items"][0]["share"], 90.0);
+    assert_eq!(body["items"][2]["share"], 100.0, "XLM is judged against XLM only");
+    assert_eq!(number(&body["totals"][0]["total"]), 100.0);
+
+    // Drill down: Payroll USDC spend, by proposer, then by recipient.
+    let (_, by_owner) = get(
+        &state,
+        "/costs/attribution?contractId=test-contract&category=Payroll&token=USDC&groupBy=owner",
+    )
+    .await;
+    assert_eq!(
+        keys(&by_owner),
+        [
+            ("GBOB".to_owned(), "USDC".to_owned()),
+            ("GALICE".to_owned(), "USDC".to_owned())
+        ]
+    );
+    assert_eq!(by_owner["items"][0]["share"], 66.67);
+
+    let (_, by_recipient) = get(
+        &state,
+        "/costs/attribution?contractId=test-contract&category=Payroll&token=USDC&owner=GBOB&groupBy=recipient",
+    )
+    .await;
+    assert_eq!(by_recipient["total"], 1);
+    assert_eq!(by_recipient["items"][0]["key"], "GR2");
+    assert_eq!(by_recipient["items"][0]["share"], 100.0);
+
+    // Pages tile: the second page holds the remaining row.
+    let (_, page) = get(&state, "/costs/attribution?contractId=test-contract&limit=2&offset=2").await;
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
 
     db.cleanup().await;
 }

@@ -1,14 +1,23 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
+import { Check, Link2, Printer } from "lucide-react";
+import { buildProposalShareUrl, parseProposalId } from "../lib/shareLinks";
+import { getTokenBalanceOf, getTreasuryTokenBalance } from "../lib/contract";
+import { previewProposalExecution, type ProposalExecutionDryRun } from "../lib/transactionPreview";
+import { rawCidFromDigestHex } from "../lib/ipfs";
+import { stroopsToDisplay } from "../lib/soroban";
 import { ApprovalBar } from "../components/ApprovalBar";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorState } from "../components/ErrorState";
+import { MarkdownDescription } from "../components/MarkdownDescription";
 import { LoadingState } from "../components/LoadingState";
 import { StatusBadge } from "../components/StatusBadge";
 import { PageState } from "../components/PageState";
 import { FiatValue } from "../components/FiatValue";
 import { ProposalRiskPanel } from "../components/ProposalRiskPanel";
 import { ShareQrCode } from "../components/ShareQrCode";
+import { ProposalReviewSheet } from "../components/ProposalReviewSheet";
+import { latestLedger } from "../lib/latestLedger";
 import type { Proposal, ProposalEvent } from "../types/accord";
 import {
   getHistoricalWeightChangeEvents,
@@ -23,6 +32,11 @@ type ProposalDetailPageProps = {
   walletAddress: string | null;
   onApprove: (id: number) => void;
   onExecute: (id: number) => void;
+  /**
+   * Forces the read-only view. Without a wallet the page is always read-only:
+   * the proposal stays fully readable, but no write action is offered.
+   */
+  readOnly?: boolean;
   /** Forces the loading state (used by the page-state matrix tests). */
   loading?: boolean;
   /** Forces the error state (used by the page-state matrix tests). */
@@ -97,23 +111,38 @@ export function ProposalDetailPage({
   walletAddress,
   onApprove,
   onExecute,
+  readOnly = false,
   loading = false,
   error = null,
   onRetry,
 }: ProposalDetailPageProps) {
   const { id } = useParams();
-  const proposalId = Number(id);
-  const proposal = Number.isInteger(proposalId)
+  const proposalId = parseProposalId(id);
+  const proposal = proposalId !== null
     ? proposals.find((candidate) => candidate.id === proposalId)
     : undefined;
   const connected = Boolean(walletAddress);
-  const showApprove = proposal?.status === "pending" && !proposal.userHasApproved;
-  const showExecute = connected && proposal?.status === "ready";
+  const isReadOnly = readOnly || !connected;
+  const showApprove =
+    !isReadOnly && proposal?.status === "pending" && !proposal.userHasApproved;
+  const showExecute = !isReadOnly && connected && proposal?.status === "ready";
+  const shareUrl =
+    proposalId !== null && typeof window !== "undefined"
+      ? buildProposalShareUrl(window.location.origin, proposalId)
+      : "";
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
+  /** Set while the review sheet is being printed; the sheet is mounted only then. */
+  const [sheetCapturedAt, setSheetCapturedAt] = useState<Date | null>(null);
 
   const [events, setEvents] = useState<ProposalEvent[]>([]);
   const [loadingEvents, setLoadingEvents] = useState<boolean>(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
+  const [dryRun, setDryRun] = useState<ProposalExecutionDryRun | null>(null);
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [dryRunError, setDryRunError] = useState<string | null>(null);
+  const [liveBalances, setLiveBalances] = useState<Array<{ label: string; amount: string }> | null>(null);
+  const [liveBalanceError, setLiveBalanceError] = useState<string | null>(null);
 
   // Owners / weights for weight-based approval bar
   const [ownerAddresses, setOwnerAddresses] = useState<string[]>([]);
@@ -205,6 +234,69 @@ export function ProposalDetailPage({
     };
   }, [proposal?.id, proposal?.status]);
 
+  useEffect(() => {
+    if (
+      proposal?.status !== "executed" ||
+      proposal.kind !== "transfer" ||
+      !proposal.tokenAddress ||
+      !proposal.recipientAddress
+    ) {
+      setLiveBalances(null);
+      setLiveBalanceError(null);
+      return;
+    }
+
+    let active = true;
+    Promise.all([
+      getTreasuryTokenBalance(proposal.tokenAddress),
+      getTokenBalanceOf(proposal.tokenAddress, proposal.recipientAddress),
+    ])
+      .then(([treasury, recipient]) => {
+        if (active) {
+          setLiveBalances([
+            { label: "Treasury", amount: stroopsToDisplay(treasury) },
+            { label: "Recipient", amount: stroopsToDisplay(recipient) },
+          ]);
+        }
+      })
+      .catch((reason: unknown) => {
+        if (active) {
+          setLiveBalanceError(reason instanceof Error ? reason.message : "Could not read current balances.");
+        }
+      });
+
+    return () => { active = false; };
+  }, [proposal?.id, proposal?.status, proposal?.kind, proposal?.tokenAddress, proposal?.recipientAddress]);
+
+  useEffect(() => {
+    if (!copiedShareLink) return;
+    const timeout = window.setTimeout(() => setCopiedShareLink(false), 1500);
+    return () => window.clearTimeout(timeout);
+  }, [copiedShareLink]);
+
+  // Print the review sheet once it is mounted, and unmount it afterwards.
+  // Opens the browser print dialog only; no wallet or contract call.
+  useEffect(() => {
+    if (!sheetCapturedAt) return;
+    const done = () => setSheetCapturedAt(null);
+    window.addEventListener("afterprint", done);
+    const timer = window.setTimeout(() => window.print(), 0);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("afterprint", done);
+    };
+  }, [sheetCapturedAt]);
+
+  const copyShareLink = async () => {
+    if (!shareUrl) return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedShareLink(true);
+    } catch (err) {
+      console.error("Failed to copy proposal share link:", err);
+    }
+  };
+
   if (loading) {
     return <PageState status="loading" title="Loading proposal…" />;
   }
@@ -254,8 +346,47 @@ export function ProposalDetailPage({
             Proposal #{proposal.id}
           </h1>
         </div>
-        <StatusBadge status={proposal.status} />
+        <div className="flex flex-col items-start gap-2 sm:items-end">
+          <StatusBadge status={proposal.status} />
+          <button
+            type="button"
+            onClick={copyShareLink}
+            aria-label={
+              copiedShareLink
+                ? `Proposal share link copied for proposal #${proposal.id}`
+                : `Copy proposal share link for proposal #${proposal.id}`
+            }
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-zinc-800 px-3 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-700 hover:text-white focus:outline-none focus:ring-2 focus:ring-zinc-400"
+            title={copiedShareLink ? "Link copied" : "Copy share link"}
+          >
+            {copiedShareLink ? (
+              <Check size={14} className="text-emerald-400" />
+            ) : (
+              <Link2 size={14} />
+            )}
+            {copiedShareLink ? "Copied" : "Copy link"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSheetCapturedAt(new Date())}
+            aria-label={`Print review sheet for proposal #${proposal.id}`}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-zinc-800 px-3 text-xs font-medium text-zinc-400 transition-colors hover:border-zinc-700 hover:text-white focus:outline-none focus:ring-2 focus:ring-zinc-400"
+          >
+            <Printer size={14} />
+            Print review sheet
+          </button>
+        </div>
       </div>
+
+      {isReadOnly && (
+        <p
+          role="note"
+          className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-4 py-3 text-sm text-zinc-400"
+        >
+          Read-only public view. Connect a wallet to approve or execute
+          proposals.
+        </p>
+      )}
 
       <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -297,12 +428,120 @@ export function ProposalDetailPage({
         </DetailRow>
       </section>
 
+      {proposal.attachmentHash && (
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-5" aria-labelledby="proposal-attachment-heading">
+          <h2 id="proposal-attachment-heading" className="text-sm font-semibold text-zinc-200">Supporting document</h2>
+          <p className="mt-1 break-all font-mono text-xs text-zinc-500">SHA-256 · {proposal.attachmentHash}</p>
+          {rawCidFromDigestHex(proposal.attachmentHash) && (
+            <a
+              href={`https://ipfs.io/ipfs/${rawCidFromDigestHex(proposal.attachmentHash)}`}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-3 inline-flex min-h-11 items-center rounded-lg border border-zinc-700 px-3 text-sm text-emerald-300 hover:bg-zinc-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            >
+              Open attachment on IPFS
+            </a>
+          )}
+        </section>
+      )}
+
+      {(proposal.status === "ready" || proposal.status === "executed") && (
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-5" aria-labelledby="execution-comparison-heading">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <h2 id="execution-comparison-heading" className="text-sm font-semibold text-zinc-200">Dry-run vs. execution</h2>
+              <p className="mt-1 text-sm text-zinc-400">Simulate the proposal execution to review projected balances and required authorization before signing.</p>
+            </div>
+            {!isReadOnly && proposal.status === "ready" && (
+              <button
+                type="button"
+                disabled={!walletAddress || dryRunLoading}
+                onClick={() => {
+                  if (!walletAddress) return;
+                  setDryRunLoading(true);
+                  setDryRunError(null);
+                  previewProposalExecution(walletAddress, proposal)
+                    .then(setDryRun)
+                    .catch((reason: unknown) => setDryRunError(reason instanceof Error ? reason.message : "Execution simulation failed."))
+                    .finally(() => setDryRunLoading(false));
+                }}
+                className="min-h-11 shrink-0 rounded-lg border border-zinc-700 px-3 text-sm text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+              >
+                {dryRunLoading ? "Simulating…" : dryRun ? "Run again" : "Run dry-run"}
+              </button>
+            )}
+          </div>
+          {dryRunError && <p role="alert" className="mt-3 text-sm text-red-300">{dryRunError}</p>}
+          {proposal.status === "executed" && !dryRun && (
+            <p className="mt-4 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3 text-sm text-zinc-400">
+              No dry-run snapshot is available for this execution. Run the simulation while a proposal is ready to compare its projected balances and authorization requirements with the confirmed event.
+            </p>
+          )}
+          {dryRun && (
+            <div className="mt-4 grid gap-3 md:grid-cols-2">
+              <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 p-3">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-sky-300">Simulated</h3>
+                <p className="mt-2 text-sm text-zinc-300">Estimated fee: {dryRun.feeEstimate.toFixed(7)} XLM</p>
+                <p className="mt-1 text-sm text-zinc-300">Authorization entries: {dryRun.authorizationEntryCount}</p>
+                {dryRun.balances.length > 0 && (
+                  <ul className="mt-3 space-y-2 text-xs">
+                    {dryRun.balances.map((balance) => (
+                      <li key={`${balance.label}-${balance.address}`} className="rounded bg-zinc-950/60 p-2">
+                        <span className="text-zinc-400">{balance.label}: </span>
+                        <span className="font-mono text-zinc-200">{balance.before} → {balance.after} {balance.token}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {dryRun.balanceErrors.length > 0 && (
+                  <ul role="alert" className="mt-3 space-y-1 text-xs text-amber-300">
+                    {dryRun.balanceErrors.map((message) => <li key={message}>{message}</li>)}
+                  </ul>
+                )}
+              </div>
+              <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-emerald-300">On-chain execution</h3>
+                {proposal.status === "executed" ? (
+                  <>
+                    <p className="mt-2 text-sm text-zinc-200">Execution confirmed by the contract.</p>
+                    {events.filter((event) => event.type.toLowerCase() === "executed").slice(-1).map((event) => (
+                      <p key={`${event.actor}-${event.ledger ?? event.timestamp}`} className="mt-1 break-words text-xs text-zinc-400">
+                        Executor {event.actor}{event.ledger ? ` · ledger ${event.ledger}` : ""} · {event.timestamp}
+                      </p>
+                    ))}
+                    <p className="mt-3 text-xs text-zinc-500">Current balances can include activity after this execution.</p>
+                    {liveBalanceError && <p role="alert" className="mt-2 text-xs text-red-300">{liveBalanceError}</p>}
+                    {liveBalances && (
+                      <ul className="mt-2 space-y-1 text-xs text-zinc-300">
+                        {liveBalances.map((balance) => <li key={balance.label}>{balance.label}: {balance.amount}</li>)}
+                      </ul>
+                    )}
+                  </>
+                ) : (
+                  <p className="mt-2 text-sm text-zinc-400">No execution result is recorded yet. Approve the dry-run, then execute the proposal to populate this comparison.</p>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {proposal.status === "pending" && (
         <ProposalRiskPanel proposal={proposal} history={proposals} />
       )}
 
+      {sheetCapturedAt && (
+        <div className="proposal-review-sheet-print hidden print:block">
+          <ProposalReviewSheet
+            proposal={proposal}
+            ledger={latestLedger(events)}
+            capturedAt={sheetCapturedAt}
+          />
+        </div>
+      )}
+
       <ShareQrCode
-        url={typeof window === "undefined" ? "" : window.location.href}
+        url={shareUrl}
         name={`proposal-${proposal.id}`}
       />
 
@@ -339,9 +578,10 @@ export function ProposalDetailPage({
         <p className="text-xs uppercase tracking-[0.2em] text-zinc-600 dark:text-zinc-400">
           Description
         </p>
-        <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-7 text-zinc-300">
-          {proposal.description || "No description provided."}
-        </p>
+        <MarkdownDescription
+          text={proposal.description}
+          className="mt-3 text-sm text-zinc-300"
+        />
       </section>
 
       <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
@@ -527,4 +767,3 @@ export function ProposalDetailPage({
     </div>
   );
 }
-
