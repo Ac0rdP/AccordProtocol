@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeFundingProjection,
   computeProjectedOutflowSeries,
   computeRunway,
   computeRecurringForecast,
+  exportProjectedShortfallsCsv,
+  freezeForecastProjection,
+  measureForecastAccuracy,
+  stressDelayedDeposits,
 } from "../forecast";
 import type { RecurringSchedule } from "../../types/accord";
 
@@ -149,5 +154,141 @@ describe("forecast math & outflow projections", () => {
     expect(summary.totalProjectedOutflow).toBe(600);
     expect(summary.averageMonthlyOutflow).toBe(100);
     expect(summary.runway.runwayMonths).toBe(5);
+  });
+
+  it("reports the worst same-day deficit exactly without mutating live inputs", () => {
+    const schedule: RecurringSchedule = {
+      ...sampleActiveSchedule,
+      amount: "15.0000001",
+      nextDisbursementTs: new Date("2026-01-02T09:00:00Z").getTime(),
+    };
+    const deposit = {
+      date: "2026-01-02",
+      token: "XLM",
+      amount: "10.0000000",
+      status: "confirmed" as const,
+    };
+
+    const projection = computeFundingProjection([schedule], {
+      startDate: baseDate,
+      months: 1,
+      openingBalances: { XLM: "10.0000000" },
+      deposits: [deposit],
+    });
+
+    expect(projection.shortfalls).toEqual([
+      { date: "2026-01-02", token: "XLM", amount: "5.0000001" },
+    ]);
+    expect(projection.endingBalances.XLM).toBe("4.9999999");
+    expect(schedule.amount).toBe("15.0000001");
+    expect(deposit.amount).toBe("10.0000000");
+  });
+
+  it("exports a header-only shortfall CSV for fully funded scenarios", () => {
+    expect(exportProjectedShortfallsCsv([])).toBe("date,token,amount");
+    expect(
+      exportProjectedShortfallsCsv([
+        { date: "2026-01-02", token: "XLM", amount: "0.0000001" },
+      ]),
+    ).toBe('"date","token","amount"\r\n"2026-01-02","XLM","0.0000001"');
+  });
+
+  it("moves delayed deposits beyond the horizon out of the scenario without changing inputs", () => {
+    const deposit = {
+      date: "2026-01-31",
+      token: "USDC",
+      amount: "100.25",
+      status: "expected" as const,
+    };
+    const scenario = stressDelayedDeposits([], {
+      startDate: baseDate,
+      months: 1,
+      openingBalances: { USDC: "100" },
+      deposits: [deposit],
+    }, 2);
+
+    expect(scenario.delayedDepositsOutsideHorizon).toEqual([
+      { ...deposit, date: "2026-02-02" },
+    ]);
+    expect(scenario.original.endingBalances.USDC).toBe("200.25");
+    expect(scenario.delayed.endingBalances.USDC).toBe("100");
+    expect(deposit.date).toBe("2026-01-31");
+  });
+
+  it("compares reserve breaches between the original and delayed deposit plans", () => {
+    const scenario = stressDelayedDeposits(
+      [{
+        ...sampleActiveSchedule,
+        amount: "10",
+        nextDisbursementTs: new Date("2026-01-05T00:00:00Z").getTime(),
+      }],
+      {
+        startDate: baseDate,
+        months: 1,
+        openingBalances: { XLM: "0" },
+        minimumReserves: { XLM: "5" },
+        deposits: [
+          { date: "2026-01-01", token: "XLM", amount: "20", status: "expected" },
+        ],
+      },
+      5,
+    );
+
+    expect(scenario.original.reserveBreaches).toEqual([]);
+    expect(scenario.delayed.reserveBreaches).toEqual([
+      { date: "2026-01-05", token: "XLM", amount: "15" },
+    ]);
+  });
+
+  it("keeps deposits and balances independent for multiple assets on one date", () => {
+    const projection = computeFundingProjection([], {
+      startDate: baseDate,
+      months: 1,
+      openingBalances: { XLM: "1", USDC: "2" },
+      deposits: [
+        { date: "2026-01-05", token: "XLM", amount: "0.5", status: "expected" },
+        { date: "2026-01-05", token: "USDC", amount: "0.25", status: "confirmed" },
+      ],
+    });
+
+    expect(projection.endingBalances).toEqual({ USDC: "2.25", XLM: "1.5" });
+    expect(projection.shortfalls).toEqual([]);
+  });
+
+  it("distinguishes a recorded zero outflow from a missing observation", () => {
+    const frozen = freezeForecastProjection(
+      [{
+        ...sampleActiveSchedule,
+        amount: "1",
+        interval: 24 * 60 * 60,
+        nextDisbursementTs: new Date("2026-01-02T00:00:00Z").getTime(),
+      }],
+      baseDate,
+      1,
+    );
+    const rows = measureForecastAccuracy(
+      frozen,
+      [{ date: "2026-01-02", token: "XLM", amount: "0" }],
+      "2026-01-03",
+    );
+
+    expect(rows).toEqual([
+      {
+        date: "2026-01-02",
+        token: "XLM",
+        expected: "1",
+        actual: "0",
+        absoluteError: "1",
+        status: "observed",
+      },
+      {
+        date: "2026-01-03",
+        token: "XLM",
+        expected: "1",
+        actual: null,
+        absoluteError: null,
+        status: "missing",
+      },
+    ]);
   });
 });
