@@ -284,7 +284,8 @@ The contract records an explicit **storage-schema version** in instance storage 
 | `5` | `initialize`, `migrate_storage` | Staged-upgrade record (`UPGSTG`) holding the pending WASM hash, staging timestamp, first co-signer, and `execute_after` derived from `TLOCK`. |
 | `6` | `initialize`, `migrate_storage` | Recursive `ProposalKind::Batch(Vec<ProposalKind>)` stored inside `("PROP", id)`; no new top-level storage key. |
 | `7` | `initialize`, `migrate_storage`, `migrate_to_v7` | Proposal comments (`("PCOMM", id)`) and optional discussion references (`("PDISC", id)`). Missing keys read as empty/none, so no backfill is needed. |
-| `8` (current) | `initialize`, `migrate_storage`, `migrate_to_v8` | Proposal amendment history (`("PAMD", id)`) containing append-only snapshots. Missing keys read as an empty list, so no backfill is needed. |
+| `8` | `initialize`, `migrate_storage`, `migrate_to_v8` | Proposal amendment history (`("PAMD", id)`) containing append-only snapshots. Missing keys read as an empty list, so no backfill is needed. |
+| `9` (current) | `initialize`, `migrate_storage`, `migrate_to_v9` | Recurring-payment cap/top-up fields in `ModifyRecurringParams` and `RecurringPaymentModifiedEvent`; existing schedule records need no backfill. |
 
 **Upgrade path between versions:**
 
@@ -297,6 +298,7 @@ The contract records an explicit **storage-schema version** in instance storage 
 - **`5` → `6`:** run `migrate_storage(approvers, 5, 6)`. No backfill is needed because no new storage key is introduced; the recursive batch proposal kind only affects the serialized shape of `("PROP", id)` records written after the upgrade, and the migration stamps `STOVER = 6`.
 - **`6` → `7`:** run `migrate_storage(approvers, 6, 7)` or the compatibility entrypoint `migrate_to_v7(approvers)`. No backfill is needed: absent comment and discussion keys read as an empty list and `None`, respectively; the migration stamps `STOVER = 7`.
 - **`7` → `8`:** run `migrate_storage(approvers, 7, 8)` or the compatibility entrypoint `migrate_to_v8(approvers)`. No backfill is needed: an absent `("PAMD", id)` key reads as an empty amendment history; the migration stamps `STOVER = 8`.
+- **`8` → `9`:** run `migrate_storage(approvers, 8, 9)` or `migrate_to_v9(approvers)`. No backfill is needed: existing recurring schedules retain their current `total_cap` and `total_disbursed`; the migration stamps `STOVER = 9`.
 
 Because the version key lives in the shared instance entry, it is bumped by the same threshold-and-bump policy as every other instance key (see [Bump-on-Access Strategy and Configuration](#bump-on-access-strategy-and-configuration)).
 
@@ -845,6 +847,14 @@ pub struct RecurringPayment {
     pub last_disbursed_at: u64,
 }
 ```
+
+Recurring caps may be increased through governance with
+`create_recurring_top_up_proposal` or `create_recurring_cap_proposal`.
+Top-ups increase `total_cap`; if a schedule is uncapped (`total_cap = 0`),
+the top-up establishes a finite cap at `total_disbursed + top_up_amount`.
+Cap changes must not reduce the cap below `total_disbursed`. The read views
+`get_recurring_remaining_balance` and `get_recurring_remaining` return the
+capped balance remaining, or `i128::MAX` for an uncapped schedule.
 
 #### Status Lifecycle (`RecurringStatus`)
 - **Active**: The schedule is live and eligible for disbursement once temporal constraints (intervals/cliffs) are met.

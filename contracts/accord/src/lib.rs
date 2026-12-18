@@ -558,6 +558,8 @@ pub struct ModifyRecurringParams {
     pub new_amount: Option<i128>,
     pub new_interval_secs: Option<u64>,
     pub new_end_time: Option<u64>,
+    pub new_total_cap: Option<i128>,
+    pub top_up_amount: Option<i128>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1516,6 +1518,10 @@ pub struct RecurringPaymentModifiedEvent {
     pub new_interval: u64,
     pub previous_end_time: u64,
     pub new_end_time: u64,
+    pub previous_total_cap: i128,
+    pub new_total_cap: i128,
+    pub top_up_amount: i128,
+    pub remaining_after: i128,
     /// Event-schema version. See `EVENT_SCHEMA_VERSION`.
     pub version: u32,
 }
@@ -1909,6 +1915,14 @@ pub enum ContractError {
     AmendmentUnsupported = 138,
     ProposalAmendmentLimitReached = 139,
     ProposalAmendedAfterQuorum = 140,
+    /// Recurring top-up amount must be positive.
+    InvalidRecurringTopUp = 141,
+    /// A recurring cap cannot be set below the amount already disbursed.
+    RecurringCapBelowDisbursed = 142,
+    /// A recurring cap/top-up would overflow an i128 amount.
+    RecurringCapArithmeticOverflow = 143,
+    /// A recurring cap/top-up proposal changes no limit.
+    RecurringTopUpNoChanges = 144,
 }
 
 // ─── Storage Keys ────────────────────────────────────────────────────────────
@@ -2149,7 +2163,8 @@ pub const DEFAULT_OWNER_ROLES: [Role; 3] = [Role::Proposer, Role::Approver, Role
 /// Version 6 adds atomic multi-action batch proposals.
 /// Version 7 adds proposal comments and discussion references.
 /// Version 8 adds append-only proposal amendment history.
-const STORAGE_SCHEMA_VERSION: u32 = 8;
+/// Version 9 adds recurring-payment cap/top-up modification parameters.
+const STORAGE_SCHEMA_VERSION: u32 = 9;
 
 /// Every storage layout this contract can read or migrate to. `0` is the
 /// pre-versioning legacy layout, `1` added weighted governance/RBAC, `2` added
@@ -2159,7 +2174,7 @@ const STORAGE_SCHEMA_VERSION: u32 = 8;
 /// added atomic multi-action batch proposals, and `7` added proposal comments
 /// and discussion references. A version outside this list is unknown and must
 /// be refused.
-pub const SUPPORTED_STORAGE_VERSIONS: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+pub const SUPPORTED_STORAGE_VERSIONS: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 /// Minimum delay between a `RotateOwner` proposal reaching quorum and its
 /// activation. Gives the existing owner key time to object before handoff.
@@ -2187,7 +2202,9 @@ const MAX_GUARDIANS: u32 = 10;
 ///   3 — adds abstention events and participation fields to the abstention
 ///       views. Abstentions are participation records and never approval weight.
 ///   4 — adds proposal-comment and discussion-reference events.
-pub const EVENT_SCHEMA_VERSION: u32 = 5;
+///   5 — adds proposal amendment events.
+///   6 — adds recurring cap/top-up fields to modification events.
+pub const EVENT_SCHEMA_VERSION: u32 = 6;
 
 fn max_single_owner_weight_pct_key() -> Symbol {
     symbol_short!("MAXOWNP")
@@ -2474,6 +2491,60 @@ fn derive_recurring_status(env: &Env, schedule: &RecurringPayment) -> RecurringS
     }
 
     RecurringStatus::Active
+}
+
+fn recurring_remaining(schedule: &RecurringPayment) -> i128 {
+    if schedule.total_cap <= 0 {
+        i128::MAX
+    } else {
+        schedule
+            .total_cap
+            .saturating_sub(schedule.total_disbursed)
+            .max(0)
+    }
+}
+
+fn apply_recurring_cap_changes(
+    schedule: &RecurringPayment,
+    new_total_cap: &Option<i128>,
+    top_up_amount: &Option<i128>,
+) -> Result<i128, ContractError> {
+    let mut new_cap = schedule.total_cap;
+
+    if let Some(cap) = new_total_cap {
+        if *cap < 0 {
+            return Err(ContractError::InvalidCap);
+        }
+        if *cap == schedule.total_cap {
+            return Err(ContractError::RecurringTopUpNoChanges);
+        }
+        if *cap > 0 && *cap < schedule.total_disbursed {
+            return Err(ContractError::RecurringCapBelowDisbursed);
+        }
+        if *cap > schedule.total_cap {
+            new_cap = *cap;
+        } else if *cap != schedule.total_cap {
+            return Err(ContractError::InvalidCap);
+        }
+    }
+
+    if let Some(top_up) = top_up_amount {
+        if *top_up < MIN_AMOUNT {
+            return Err(ContractError::InvalidRecurringTopUp);
+        }
+        if new_cap == 0 {
+            new_cap = schedule
+                .total_disbursed
+                .checked_add(*top_up)
+                .ok_or(ContractError::RecurringCapArithmeticOverflow)?;
+        } else {
+            new_cap = new_cap
+                .checked_add(*top_up)
+                .ok_or(ContractError::RecurringCapArithmeticOverflow)?;
+        }
+    }
+
+    Ok(new_cap)
 }
 
 // ─── Storage Helpers ─────────────────────────────────────────────────────────
@@ -7064,6 +7135,14 @@ impl AccordContract {
         Self::migrate_storage(env, approvers, current, 8)
     }
 
+    pub fn migrate_to_v9(
+        env: Env,
+        approvers: Vec<Address>,
+    ) -> Result<(), ContractError> {
+        let current = read_storage_version(&env);
+        Self::migrate_storage(env, approvers, current, 9)
+    }
+
     /// Compatibility alias for deployments that used the earlier migration
     /// entrypoint name.
     pub fn migrate_to_odr(
@@ -8328,13 +8407,18 @@ impl AccordContract {
             ProposalKind::ModifyRecurringPayment(params) => {
                 let mut schedule = read_recurring_payment(&env, params.schedule_id)?;
                 let status = derive_recurring_status(&env, &schedule);
-                if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+                let has_cap_change =
+                    params.new_total_cap.is_some() || params.top_up_amount.is_some();
+                if status == RecurringStatus::Cancelled
+                    || (status == RecurringStatus::Completed && !has_cap_change)
+                {
                     return Err(ContractError::ScheduleTerminal);
                 }
 
                 let previous_amount = schedule.amount;
                 let previous_interval = schedule.interval_secs;
                 let previous_end_time = schedule.end_time;
+                let previous_total_cap = schedule.total_cap;
 
                 if let Some(amt) = params.new_amount {
                     if amt < MIN_AMOUNT {
@@ -8354,6 +8438,14 @@ impl AccordContract {
                     }
                     schedule.end_time = end_t;
                 }
+                let top_up_amount = params.top_up_amount.unwrap_or(0);
+                let new_cap = apply_recurring_cap_changes(
+                    &schedule,
+                    &params.new_total_cap,
+                    &params.top_up_amount,
+                )?;
+                schedule.total_cap = new_cap;
+                let remaining_after = recurring_remaining(&schedule);
 
                 write_recurring_payment(&env, &schedule);
 
@@ -8368,6 +8460,10 @@ impl AccordContract {
                         new_interval: schedule.interval_secs,
                         previous_end_time,
                         new_end_time: schedule.end_time,
+                        previous_total_cap,
+                        new_total_cap: schedule.total_cap,
+                        top_up_amount,
+                        remaining_after,
                     },
                 );
             }
@@ -9432,7 +9528,7 @@ impl AccordContract {
 
         let schedule = read_recurring_payment(&env, schedule_id)?;
         let status = derive_recurring_status(&env, &schedule);
-        if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+        if status == RecurringStatus::Cancelled {
             return Err(ContractError::ScheduleTerminal);
         }
         if status == RecurringStatus::Paused {
@@ -9550,6 +9646,195 @@ impl AccordContract {
         Ok(id)
     }
 
+    /// Creates governance to top up a recurring schedule's remaining cap.
+    pub fn create_recurring_top_up_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        if top_up_amount < MIN_AMOUNT {
+            return Err(ContractError::InvalidRecurringTopUp);
+        }
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        let status = derive_recurring_status(&env, &schedule);
+        if status == RecurringStatus::Cancelled {
+            return Err(ContractError::ScheduleTerminal);
+        }
+        apply_recurring_cap_changes(&schedule, &None, &Some(top_up_amount))?;
+        validate_description(&description)?;
+        validate_deadline(&env, deadline)?;
+        let threshold = read_threshold(&env)?;
+        let id = read_next_id(&env);
+        let p_kind = ProposalKind::ModifyRecurringPayment(ModifyRecurringParams {
+            schedule_id,
+            new_amount: None,
+            new_interval_secs: None,
+            new_end_time: None,
+            new_total_cap: None,
+            top_up_amount: Some(top_up_amount),
+        });
+        let proposal = Proposal {
+            id,
+            proposer: proposer.clone(),
+            description,
+            deadline,
+            approvals: 0,
+            approval_weight: 0,
+            status: ProposalStatus::Pending,
+            kind: p_kind,
+            ready_at: 0,
+            quorum_weight: threshold,
+            category: ProposalCategory::Ops,
+            attachment_hash: None,
+        };
+        write_proposal(&env, &proposal);
+        register_active_proposal(&env, id)?;
+        let next_id = id.checked_add(1).ok_or(ContractError::ArithmeticError)?;
+        write_next_id(&env, next_id);
+        let total_weight = read_total_weight(&env);
+        env.events().publish(
+            (symbol_short!("created"),),
+            ProposalCreatedEvent {
+                version: EVENT_SCHEMA_VERSION,
+                id,
+                proposer,
+                threshold,
+                category: ProposalCategory::Ops,
+                transfers: Vec::new(&env),
+                quorum_weight: threshold,
+                total_weight_at_creation: total_weight,
+                attachment_hash: None,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Creates governance to increase a recurring schedule's total cap.
+    pub fn create_recurring_cap_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_total_cap: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        proposer.require_auth();
+        require_role(&env, &proposer, Role::Proposer)?;
+        require_not_frozen(&env)?;
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        let status = derive_recurring_status(&env, &schedule);
+        if status == RecurringStatus::Cancelled {
+            return Err(ContractError::ScheduleTerminal);
+        }
+        apply_recurring_cap_changes(&schedule, &Some(new_total_cap), &None)?;
+        validate_description(&description)?;
+        validate_deadline(&env, deadline)?;
+        let threshold = read_threshold(&env)?;
+        let id = read_next_id(&env);
+        let p_kind = ProposalKind::ModifyRecurringPayment(ModifyRecurringParams {
+            schedule_id,
+            new_amount: None,
+            new_interval_secs: None,
+            new_end_time: None,
+            new_total_cap: Some(new_total_cap),
+            top_up_amount: None,
+        });
+        let proposal = Proposal {
+            id,
+            proposer: proposer.clone(),
+            description,
+            deadline,
+            approvals: 0,
+            approval_weight: 0,
+            status: ProposalStatus::Pending,
+            kind: p_kind,
+            ready_at: 0,
+            quorum_weight: threshold,
+            category: ProposalCategory::Ops,
+            attachment_hash: None,
+        };
+        write_proposal(&env, &proposal);
+        register_active_proposal(&env, id)?;
+        let next_id = id.checked_add(1).ok_or(ContractError::ArithmeticError)?;
+        write_next_id(&env, next_id);
+        let total_weight = read_total_weight(&env);
+        env.events().publish(
+            (symbol_short!("created"),),
+            ProposalCreatedEvent {
+                version: EVENT_SCHEMA_VERSION,
+                id,
+                proposer,
+                threshold,
+                category: ProposalCategory::Ops,
+                transfers: Vec::new(&env),
+                quorum_weight: threshold,
+                total_weight_at_creation: total_weight,
+                attachment_hash: None,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn create_top_up_recurring_proposal(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        top_up_amount: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_recurring_top_up_proposal(
+            env,
+            proposer,
+            schedule_id,
+            top_up_amount,
+            description,
+            deadline,
+        )
+    }
+
+    pub fn create_change_recurring_cap(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_total_cap: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_recurring_cap_proposal(
+            env,
+            proposer,
+            schedule_id,
+            new_total_cap,
+            description,
+            deadline,
+        )
+    }
+
+    pub fn create_recurring_cap_change(
+        env: Env,
+        proposer: Address,
+        schedule_id: u64,
+        new_total_cap: i128,
+        description: String,
+        deadline: u64,
+    ) -> Result<u64, ContractError> {
+        Self::create_recurring_cap_proposal(
+            env,
+            proposer,
+            schedule_id,
+            new_total_cap,
+            description,
+            deadline,
+        )
+    }
+
     pub fn create_modify_recurring_proposal(
         env: Env,
         proposer: Address,
@@ -9597,6 +9882,8 @@ impl AccordContract {
             new_amount,
             new_interval_secs,
             new_end_time,
+            new_total_cap: None,
+            top_up_amount: None,
         });
 
         let proposal = Proposal {
@@ -9817,6 +10104,22 @@ impl AccordContract {
         let mut schedule = read_recurring_payment(&env, schedule_id)?;
         schedule.status = derive_recurring_status(&env, &schedule);
         Ok(schedule)
+    }
+
+    /// Returns the remaining capped balance, or `i128::MAX` for an uncapped schedule.
+    pub fn get_recurring_remaining_balance(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        let schedule = read_recurring_payment(&env, schedule_id)?;
+        Ok(recurring_remaining(&schedule))
+    }
+
+    pub fn get_recurring_remaining(
+        env: Env,
+        schedule_id: u64,
+    ) -> Result<i128, ContractError> {
+        Self::get_recurring_remaining_balance(env, schedule_id)
     }
 
     /// Returns the ledger timestamp of the next eligible disbursement for a schedule.
@@ -12787,13 +13090,18 @@ fn execute_proposal_kind(
         ProposalKind::ModifyRecurringPayment(params) => {
             let mut schedule = read_recurring_payment(&env, params.schedule_id)?;
             let status = derive_recurring_status(&env, &schedule);
-            if status == RecurringStatus::Cancelled || status == RecurringStatus::Completed {
+            let has_cap_change =
+                params.new_total_cap.is_some() || params.top_up_amount.is_some();
+            if status == RecurringStatus::Cancelled
+                || (status == RecurringStatus::Completed && !has_cap_change)
+            {
                 return Err(ContractError::ScheduleTerminal);
             }
 
             let previous_amount = schedule.amount;
             let previous_interval = schedule.interval_secs;
             let previous_end_time = schedule.end_time;
+            let previous_total_cap = schedule.total_cap;
 
             if let Some(amt) = params.new_amount {
                 if amt < MIN_AMOUNT {
@@ -12813,6 +13121,14 @@ fn execute_proposal_kind(
                 }
                 schedule.end_time = end_t;
             }
+            let top_up_amount = params.top_up_amount.unwrap_or(0);
+            let new_cap = apply_recurring_cap_changes(
+                &schedule,
+                &params.new_total_cap,
+                &params.top_up_amount,
+            )?;
+            schedule.total_cap = new_cap;
+            let remaining_after = recurring_remaining(&schedule);
 
             write_recurring_payment(&env, &schedule);
 
@@ -12827,6 +13143,10 @@ fn execute_proposal_kind(
                     new_interval: schedule.interval_secs,
                     previous_end_time,
                     new_end_time: schedule.end_time,
+                    previous_total_cap,
+                    new_total_cap: schedule.total_cap,
+                    top_up_amount,
+                    remaining_after,
                 },
             );
         }

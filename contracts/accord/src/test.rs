@@ -34,6 +34,89 @@ fn non_snapshot_env() -> Env {
 }
 
 #[test]
+fn recurring_top_up_increases_remaining_and_emits_modified_fields() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let create_id = client.create_recurring_proposal(
+        &owner_a,
+        &recipient,
+        &token_client.address,
+        &1_000_i128,
+        &3_600_u64,
+        &NOW,
+        &(NOW + 86_400),
+        &0_u64,
+        &10_000_i128,
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "top-up schedule"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+
+    let schedule_id = 1_u64;
+    assert_eq!(client.get_recurring_remaining_balance(&schedule_id), 10_000_i128);
+    let top_up_id = client.create_recurring_top_up_proposal(
+        &owner_a,
+        &schedule_id,
+        &2_500_i128,
+        &str(&env, "top up"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &top_up_id);
+    client.approve(&owner_b, &top_up_id);
+    client.execute(&owner_c, &top_up_id);
+    assert_eq!(client.get_recurring_remaining_balance(&schedule_id), 12_500_i128);
+}
+
+#[test]
+fn recurring_cap_change_rejects_reduction_and_below_disbursed() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let create_id = client.create_recurring_proposal(
+        &owner_a,
+        &recipient,
+        &token_client.address,
+        &1_000_i128,
+        &3_600_u64,
+        &NOW,
+        &(NOW + 86_400),
+        &0_u64,
+        &10_000_i128,
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "cap validation"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+    let schedule_id = 1_u64;
+    assert_eq!(
+        client.try_create_recurring_cap_proposal(
+            &owner_a,
+            &schedule_id,
+            &10_000_i128,
+            &str(&env, "same cap"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::RecurringTopUpNoChanges))
+    );
+    assert_eq!(
+        client.try_create_recurring_top_up_proposal(
+            &owner_a,
+            &schedule_id,
+            &0_i128,
+            &str(&env, "invalid top up"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::InvalidRecurringTopUp))
+    );
+}
+
+#[test]
 fn proposal_amendment_resets_partial_votes_and_records_history() {
     let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
     let old_recipient = Address::generate(&env);
@@ -11987,7 +12070,7 @@ fn permissionless_sweep_skips_live_proposals_and_is_idempotent_while_frozen() {
 fn storage_migration_registry_lists_supported_versions() {
     let (_, client, _, _, _, _, _) = setup(2);
     let supported = client.get_supported_storage_versions();
-    assert_eq!(supported.len(), 9);
+    assert_eq!(supported.len(), 10);
     assert!(supported.contains(0));
     assert!(supported.contains(3));
     assert!(supported.contains(4));
@@ -11995,6 +12078,7 @@ fn storage_migration_registry_lists_supported_versions() {
     assert!(supported.contains(6));
     assert!(supported.contains(7));
     assert!(supported.contains(8));
+    assert!(supported.contains(9));
     assert!(supported.contains(STORAGE_SCHEMA_VERSION));
     assert!(client.is_storage_version_supported(&STORAGE_SCHEMA_VERSION));
     assert!(!client.is_storage_version_supported(&99));
@@ -12787,7 +12871,7 @@ fn test_treasury_zero_limit_blocks_outflows() {
 }
 
 #[test]
-fn test_storage_version_8_and_migrate_storage_versions() {
+fn test_storage_version_9_and_migrate_storage_versions() {
     let (env, client, owner_a, owner_b, _, _, _) = setup(2);
 
     assert_eq!(client.get_storage_version(), STORAGE_SCHEMA_VERSION);
@@ -12796,7 +12880,7 @@ fn test_storage_version_8_and_migrate_storage_versions() {
     approvers.push_back(owner_a.clone());
     approvers.push_back(owner_b.clone());
     assert_eq!(
-        client.try_migrate_storage(&approvers, &8, &8),
+        client.try_migrate_storage(&approvers, &9, &9),
         Err(Ok(ContractError::AlreadyMigrated))
     );
 
@@ -12832,6 +12916,12 @@ fn test_storage_version_8_and_migrate_storage_versions() {
     assert_eq!(client.get_storage_version(), 8);
     assert_eq!(
         client.try_migrate_to_v8(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    client.migrate_to_v9(&approvers);
+    assert_eq!(client.get_storage_version(), 9);
+    assert_eq!(
+        client.try_migrate_to_v9(&approvers),
         Err(Ok(ContractError::AlreadyMigrated))
     );
 }
