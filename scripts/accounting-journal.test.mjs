@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addPosting, createJournal, formatAmount, parseAmount, reversePosting } from "./accounting-journal.mjs";
+import {
+  addPosting,
+  createJournal,
+  formatAmount,
+  importOpeningBalances,
+  parseAmount,
+  reversePosting,
+} from "./accounting-journal.mjs";
 
 // Synthetic fixture, no live treasury access needed.
 function sampleJournal() {
@@ -54,4 +61,46 @@ test("a reversal needs a reason and a known posting", () => {
   const journal = sampleJournal();
   assert.throws(() => reversePosting(journal, "p-1", {}), /reason is required/);
   assert.throws(() => reversePosting(journal, "missing", { reason: "x" }), /unknown posting/);
+});
+
+function openingBatch() {
+  return {
+    batchId: "ob-2026-10",
+    date: "2026-10-01",
+    treasury: "GSYNTHTREASURY1",
+    balances: [
+      { account: "treasury:main", asset: "USDC", amount: "1000.25" },
+      { account: "equity:opening", asset: "USDC", amount: "-1000.25" },
+      { account: "treasury:main", asset: "XLM", amount: "50" },
+      { account: "equity:opening", asset: "XLM", amount: "-50" },
+    ],
+  };
+}
+
+test("balanced opening balances become one posting per asset", () => {
+  const journal = createJournal();
+  const postings = importOpeningBalances(journal, openingBatch());
+  assert.deepEqual(
+    postings.map((posting) => [posting.asset, posting.date, posting.treasury]),
+    [
+      ["USDC", "2026-10-01", "GSYNTHTREASURY1"],
+      ["XLM", "2026-10-01", "GSYNTHTREASURY1"],
+    ],
+  );
+  assert.equal(journal.postings.length, 2);
+});
+
+test("an unbalanced asset total rejects the whole batch", () => {
+  const journal = createJournal();
+  const batch = openingBatch();
+  batch.balances[3].amount = "-49.9999999";
+  assert.throws(() => importOpeningBalances(journal, batch), /unbalanced opening balances for XLM: 0.0000001/);
+  assert.equal(journal.postings.length, 0);
+});
+
+test("an opening batch is applied only once", () => {
+  const journal = createJournal();
+  importOpeningBalances(journal, openingBatch());
+  assert.throws(() => importOpeningBalances(journal, openingBatch()), /already applied/);
+  assert.equal(journal.postings.length, 2);
 });

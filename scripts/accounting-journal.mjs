@@ -49,7 +49,7 @@ function requireDate(value) {
 }
 
 export function createJournal() {
-  return { postings: [], reversals: {} };
+  return { postings: [], reversals: {}, openingBatches: [] };
 }
 
 function record(journal, input) {
@@ -108,4 +108,47 @@ export function reversePosting(journal, id, { reason, reversalId, date } = {}) {
   });
   journal.reversals[id] = reversal.id;
   return reversal;
+}
+
+// Import a dated batch of opening balances. Balances are signed (debits
+// positive, credits negative) and every asset has to net to zero, otherwise the
+// whole batch is rejected. A batch id can only be applied once.
+export function importOpeningBalances(journal, batch) {
+  const batchId = requireText(batch?.batchId, "batchId");
+  const date = requireDate(batch.date);
+  const treasury = requireText(batch.treasury, "treasury");
+  if (journal.openingBatches.includes(batchId)) fail(`opening batch already applied: ${batchId}`);
+  if (!Array.isArray(batch.balances) || batch.balances.length === 0) fail("balances are required");
+
+  const byAsset = new Map();
+  for (const balance of batch.balances) {
+    const asset = requireText(balance.asset, "asset");
+    const lines = byAsset.get(asset) ?? { total: 0n, lines: [] };
+    lines.total += parseAmount(balance.amount);
+    lines.lines.push({
+      account: balance.account,
+      category: "opening-balance",
+      amount: balance.amount,
+    });
+    byAsset.set(asset, lines);
+  }
+  for (const [asset, { total }] of byAsset) {
+    if (total !== 0n) fail(`unbalanced opening balances for ${asset}: ${formatAmount(total)}`);
+  }
+
+  // Check ids first so a clash cannot leave half a batch behind.
+  const inputs = [...byAsset].map(([asset, { lines }]) => ({
+    id: `opening-${batchId}-${asset}`,
+    treasury,
+    asset,
+    date,
+    memo: `Opening balances ${batchId}`,
+    lines,
+  }));
+  for (const input of inputs) {
+    if (journal.postings.some((posting) => posting.id === input.id)) fail(`duplicate posting id: ${input.id}`);
+  }
+  const postings = inputs.map((input) => record(journal, input));
+  journal.openingBatches.push(batchId);
+  return postings;
 }
