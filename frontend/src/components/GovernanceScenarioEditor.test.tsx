@@ -17,7 +17,12 @@ describe("GovernanceScenarioEditor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Equal weights" }));
     expect(screen.getAllByText(/voting weight 1/).length).toBe(3);
 
+    const diff = screen.getByTestId("governance-settings-diff").textContent ?? "";
+    expect(diff).toContain("Threshold 6 → 6");
+    expect(diff).toContain("5 → 1");
+
     fireEvent.click(screen.getByRole("button", { name: "Reset scenario" }));
+    expect(screen.queryByTestId("governance-settings-diff")).toBeNull();
     expect(screen.getByText(/voting weight 5/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Single-owner absence" }));
