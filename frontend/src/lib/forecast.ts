@@ -204,3 +204,36 @@ export function computeRecurringForecast(
     runway,
   };
 }
+
+export type ForecastScenario = {
+  id: string;
+  name: string;
+  currentBalance: number;
+  schedules: RecurringSchedule[];
+};
+
+export function createForecastScenario(
+  name: string,
+  schedules: RecurringSchedule[],
+  currentBalance = 0,
+): ForecastScenario {
+  return {
+    id: `scenario-${name.toLowerCase().replace(/\s+/g, "-")}`,
+    name,
+    currentBalance,
+    schedules: schedules.map((s) => ({ ...s })),
+  };
+}
+
+export function updateScenarioSchedule(
+  scenario: ForecastScenario,
+  scheduleId: string,
+  patch: Partial<RecurringSchedule>,
+): ForecastScenario {
+  return {
+    ...scenario,
+    schedules: scenario.schedules.map((s) =>
+      s.id === scheduleId ? { ...s, ...patch } : { ...s },
+    ),
+  };
+}
