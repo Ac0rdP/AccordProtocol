@@ -233,3 +233,64 @@ export function previewTransfer(
     { ...to, activity: [...to.activity, incoming] },
   ];
 }
+
+export type ReplayConflict = { id: string; reason: string };
+export type ReplayResult = {
+  fund: Fund;
+  applied: string[];
+  /** Records already present with identical content. Importing them again changes nothing. */
+  ignored: string[];
+  /** Records reusing an existing ID with different content, or outside the fund scope. */
+  conflicts: ReplayConflict[];
+  balance: bigint;
+};
+
+function fingerprint(record: Activity) {
+  return JSON.stringify(record, (_key, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : value,
+  );
+}
+
+/**
+ * Replays allocation, payment and transfer records onto one fund by stable ID.
+ * Repeated imports are ignored; a reused ID with different content is reported
+ * and left out. Records for another treasury or token are rejected.
+ */
+export function replayActivity(fund: Fund, records: Activity[]): ReplayResult {
+  const known = new Map(fund.activity.map((record) => [record.id, fingerprint(record)]));
+  const activity = [...fund.activity];
+  const applied: string[] = [];
+  const ignored: string[] = [];
+  const conflicts: ReplayConflict[] = [];
+  for (const record of records) {
+    const scoped = record as Activity & { treasury?: string; token?: string };
+    try {
+      required(record.id);
+      day(record.date);
+      units(record.amount);
+    } catch (error) {
+      conflicts.push({ id: String(record.id), reason: (error as Error).message });
+      continue;
+    }
+    if (
+      (scoped.treasury !== undefined && scoped.treasury !== fund.treasury) ||
+      (scoped.token !== undefined && scoped.token !== fund.token)
+    ) {
+      conflicts.push({ id: record.id, reason: "Record belongs to another treasury or token." });
+      continue;
+    }
+    const print = fingerprint(record);
+    const existing = known.get(record.id);
+    if (existing === undefined) {
+      known.set(record.id, print);
+      activity.push(record);
+      applied.push(record.id);
+    } else if (existing === print) ignored.push(record.id);
+    else conflicts.push({ id: record.id, reason: "ID already used by a different record." });
+  }
+  const rebuilt = { ...fund, activity };
+  const end = activity.reduce((latest, record) => (record.date > latest ? record.date : latest), fund.start);
+  return { fund: rebuilt, applied, ignored, conflicts, balance: statement(rebuilt, "0001-01-01", end).closing };
+}
