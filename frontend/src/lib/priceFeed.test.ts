@@ -4,6 +4,7 @@ import {
   formatFreshness,
   formatUsd,
   importHistoricalRates,
+  labelValuation,
   resolveRateAt,
   toFiat,
 } from "./priceFeed";
@@ -56,5 +57,26 @@ describe("historical rates", () => {
     expect(resolveRateAt(book, "XLM", "USD", 5 * DAY, 3 * DAY)?.rate).toBe(0.2);
     expect(resolveRateAt(book, "XLM", "USD", DAY - 1, 10 * DAY)).toBeNull();
     expect(resolveRateAt(book, "XLM", "USD", 5 * DAY, DAY)).toBeNull();
+  });
+
+  it("labels missing and stale valuations instead of reporting zero", () => {
+    const book = importHistoricalRates(rows);
+    expect(labelValuation(book, "XLM", 100, "USD", 3 * DAY, DAY)).toEqual({
+      status: "ok",
+      value: 20,
+      currency: "USD",
+      lastAvailableAt: 3 * DAY,
+    });
+    expect(labelValuation(book, "XLM", 100, "USD", 5 * DAY, DAY)).toMatchObject({
+      status: "stale",
+      value: null,
+      lastAvailableAt: 3 * DAY,
+    });
+    expect(labelValuation(book, "BTC", 1, "USD", 5 * DAY, DAY)).toEqual({
+      status: "missing",
+      value: null,
+      currency: "USD",
+      lastAvailableAt: null,
+    });
   });
 });

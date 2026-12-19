@@ -137,3 +137,32 @@ export function resolveRateAt(
   }
   return best && executedAt - best.observedAt <= maxAgeMs ? best : null;
 }
+
+export type ValuationLabel = {
+  status: "ok" | "stale" | "missing";
+  /** Converted amount, or null when it cannot be valued. Never 0 for missing data. */
+  value: number | null;
+  currency: string;
+  /** Timestamp of the last available quote at or before execution, when known. */
+  lastAvailableAt: number | null;
+};
+
+/** Labels a converted amount so missing or stale quotes are not shown as zero value. */
+export function labelValuation(
+  book: RateBook,
+  token: string,
+  amount: number,
+  currency: string,
+  executedAt: number,
+  maxAgeMs: number,
+): ValuationLabel {
+  const list = book[rateKey(token, currency)] ?? [];
+  const earlier = list.filter((q) => q.observedAt <= executedAt);
+  const last = earlier.length > 0 ? earlier[earlier.length - 1] : null;
+  const lastAvailableAt = last ? last.observedAt : null;
+  if (!last) return { status: "missing", value: null, currency: currency.toUpperCase(), lastAvailableAt };
+  if (executedAt - last.observedAt > maxAgeMs) {
+    return { status: "stale", value: null, currency: currency.toUpperCase(), lastAvailableAt };
+  }
+  return { status: "ok", value: amount * last.rate, currency: currency.toUpperCase(), lastAvailableAt };
+}
