@@ -1,3 +1,6 @@
+export * from "./expenseReimbursements";
+export * from "./grantAgreements";
+
 const STORAGE_KEY = "accord.proposal-workspaces.v1";
 
 export type ProposalWorkspace = {
