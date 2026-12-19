@@ -118,3 +118,22 @@ export function importHistoricalRates(rows: HistoricalRate[]): RateBook {
   for (const list of Object.values(book)) list.sort((a, b) => a.observedAt - b.observedAt);
   return book;
 }
+
+/**
+ * Picks the latest quote at or before execution time that is no older than
+ * maxAgeMs. A quote observed after execution is never used.
+ */
+export function resolveRateAt(
+  book: RateBook,
+  token: string,
+  currency: string,
+  executedAt: number,
+  maxAgeMs: number,
+): HistoricalRate | null {
+  const list = book[rateKey(token, currency)] ?? [];
+  let best: HistoricalRate | null = null;
+  for (const quote of list) {
+    if (quote.observedAt <= executedAt) best = quote;
+  }
+  return best && executedAt - best.observedAt <= maxAgeMs ? best : null;
+}

@@ -4,6 +4,7 @@ import {
   formatFreshness,
   formatUsd,
   importHistoricalRates,
+  resolveRateAt,
   toFiat,
 } from "./priceFeed";
 
@@ -47,5 +48,13 @@ describe("historical rates", () => {
     expect(book["XLM/USD"].map((q) => q.rate)).toEqual([0.1, 0.2, 0.3]);
     expect(() => importHistoricalRates([{ ...rows[0], rate: 0 }])).toThrow("Nonpositive");
     expect(() => importHistoricalRates([rows[0], { ...rows[0], rate: 0.11 }])).toThrow("Conflicting");
+  });
+
+  it("resolves the latest quote at or before execution and never a later one", () => {
+    const book = importHistoricalRates(rows);
+    expect(resolveRateAt(book, "XLM", "USD", 3 * DAY, 2 * DAY)?.rate).toBe(0.2);
+    expect(resolveRateAt(book, "XLM", "USD", 5 * DAY, 3 * DAY)?.rate).toBe(0.2);
+    expect(resolveRateAt(book, "XLM", "USD", DAY - 1, 10 * DAY)).toBeNull();
+    expect(resolveRateAt(book, "XLM", "USD", 5 * DAY, DAY)).toBeNull();
   });
 });
