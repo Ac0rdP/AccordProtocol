@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { statementCsv, valuationCoverage, type ValuationLine } from "./valuation";
+import { quoteProvenance, statementCsv, valuationCoverage, type ValuationLine } from "./valuation";
 
 const rate = { value: "0.12", source: "synthetic-feed", sourceId: "q-1", timestamp: 1_700_000_000_000 };
 
@@ -23,6 +23,18 @@ describe("valuationCoverage", () => {
     const result = valuationCoverage([lines[0]]);
     expect(result.partial).toBe(false);
     expect(result.assets[0].unpricedNative).toBe("0");
+  });
+});
+
+describe("quoteProvenance", () => {
+  it("reports source, timestamp and rate, and nothing for an unconverted line", () => {
+    expect(quoteProvenance(lines[0])).toMatchObject({
+      source: "synthetic-feed",
+      sourceId: "q-1",
+      rate: "0.12",
+      timestamp: "2023-11-14T22:13:20.000Z",
+    });
+    expect(quoteProvenance(lines[1])).toBeNull();
   });
 });
 

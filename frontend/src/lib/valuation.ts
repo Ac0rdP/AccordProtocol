@@ -61,6 +61,19 @@ export function valuationCoverage(lines: ValuationLine[]): ValuationCoverage {
   };
 }
 
+/** Source, time and rate behind one converted line, or null when it was never converted. */
+export function quoteProvenance(line: ValuationLine) {
+  if (!line.rate) return null;
+  const at = new Date(line.rate.timestamp).toISOString();
+  return {
+    source: line.rate.source,
+    sourceId: line.rate.sourceId,
+    timestamp: at,
+    rate: line.rate.value,
+    text: `${line.asset} to ${line.reportingCurrency} at ${line.rate.value} from ${line.rate.source} (${at})`,
+  };
+}
+
 function cell(value: string): string {
   return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }
