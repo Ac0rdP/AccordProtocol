@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { statementCsv, type ValuationLine } from "./valuation";
+import { statementCsv, valuationCoverage, type ValuationLine } from "./valuation";
 
 const rate = { value: "0.12", source: "synthetic-feed", sourceId: "q-1", timestamp: 1_700_000_000_000 };
 
@@ -8,6 +8,23 @@ const lines: ValuationLine[] = [
   { id: "b", asset: "XLM", nativeAmount: "10.25", reportingCurrency: "USD", reportingAmount: null, rate: null },
   { id: "c", asset: "XLM", nativeAmount: "0.5", reportingCurrency: "USD", reportingAmount: null, rate: null },
 ];
+
+describe("valuationCoverage", () => {
+  it("counts priced and unpriced lines and sums unpriced native amounts exactly", () => {
+    const result = valuationCoverage(lines);
+    expect(result.assets).toEqual([
+      { asset: "XLM", priced: 1, unpriced: 2, unpricedNative: "10.75" },
+    ]);
+    expect(result.partial).toBe(true);
+    expect(result.label).toMatch(/Partial total/);
+  });
+
+  it("is not partial when every line is priced", () => {
+    const result = valuationCoverage([lines[0]]);
+    expect(result.partial).toBe(false);
+    expect(result.assets[0].unpricedNative).toBe("0");
+  });
+});
 
 describe("statementCsv", () => {
   it("puts native and reporting amounts side by side and leaves a missing conversion blank", () => {
