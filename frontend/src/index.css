@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* Enable class-based dark mode (Tailwind v4 equivalent of darkMode: 'class') */
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
   --animate-fade-in-up: fade-in-up 1s ease-out forwards;
 
@@ -12,5 +15,22 @@
       opacity: 1;
       transform: translateY(0);
     }
+  }
+}
+
+/* Proposal review sheet (#1254): when printing a proposal, print only the sheet. */
+@media print {
+  body:has(.proposal-review-sheet-print) * {
+    visibility: hidden;
+  }
+  .proposal-review-sheet-print,
+  .proposal-review-sheet-print * {
+    visibility: visible;
+  }
+  .proposal-review-sheet-print {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+    background: white;
   }
 }
