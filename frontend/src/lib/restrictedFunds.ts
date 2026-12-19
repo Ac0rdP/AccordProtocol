@@ -318,6 +318,38 @@ export function calculateUnrestrictedReserves(
   });
 }
 
+export type ExpiringFund = { fund: Fund; remainingDays: number };
+
+export function listExpiringFunds(funds: Fund[], asOf: string): {
+  expiring: ExpiringFund[];
+  openEnded: Fund[];
+} {
+  day(asOf);
+  const asOfTime = Date.parse(`${asOf}T00:00:00.000Z`);
+  const expiring: ExpiringFund[] = [];
+  const openEnded: Fund[] = [];
+  for (const fund of funds) {
+    if (fund.end === undefined) {
+      openEnded.push(fund);
+      continue;
+    }
+    day(fund.end);
+    expiring.push({
+      fund,
+      remainingDays: Math.floor(
+        (Date.parse(`${fund.end}T00:00:00.000Z`) - asOfTime) / 86_400_000,
+      ),
+    });
+  }
+  expiring.sort(
+    (left, right) =>
+      left.remainingDays - right.remainingDays ||
+      left.fund.id.localeCompare(right.fund.id),
+  );
+  openEnded.sort((left, right) => left.id.localeCompare(right.id));
+  return { expiring, openEnded };
+}
+
 export function statement(fund: Fund, start: string, end: string) {
   day(start);
   day(end);

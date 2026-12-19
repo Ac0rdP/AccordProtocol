@@ -5,6 +5,7 @@ import {
   assignProposalSpending,
   calculateUnrestrictedReserves,
   displayUnits,
+  listExpiringFunds,
   parseFunds,
   previewTransfer,
   sponsorCsv,
@@ -84,6 +85,7 @@ export function RestrictedFunds() {
         asOf,
       )
     : [];
+  const expiries = listExpiringFunds(funds, asOf);
 
   const updateFunds = (next: Fund[]) => {
     setFunds(next);
@@ -251,6 +253,34 @@ export function RestrictedFunds() {
             );
           })}
         </dl>
+      </div>
+      <div className="space-y-3 rounded-lg border border-zinc-800 p-4">
+        <h4 className="font-semibold">Restriction expirations</h4>
+        <h5 className="text-zinc-400">Dated restrictions</h5>
+        {expiries.expiring.length ? (
+          <ol aria-label="Restrictions sorted by remaining days">
+            {expiries.expiring.map(({ fund: item, remainingDays }) => (
+              <li key={item.id} className="flex flex-wrap gap-2 py-1">
+                <span>{item.purpose}</span>
+                <span className="text-zinc-400">
+                  Ends {item.end} · {remainingDays} days remaining
+                </span>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p>No dated restrictions.</p>
+        )}
+        <h5 className="text-zinc-400">Open-ended restrictions</h5>
+        {expiries.openEnded.length ? (
+          <ul aria-label="Open-ended restrictions">
+            {expiries.openEnded.map((item) => (
+              <li key={item.id}>{item.purpose}</li>
+            ))}
+          </ul>
+        ) : (
+          <p>None.</p>
+        )}
       </div>
       {operationError && <p role="alert">{operationError}</p>}
       <div className="space-y-3 rounded-lg border border-zinc-800 p-4">

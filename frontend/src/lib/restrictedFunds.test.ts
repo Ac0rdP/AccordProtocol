@@ -4,6 +4,7 @@ import {
   assignProposalSpending,
   calculateUnrestrictedReserves,
   displayUnits,
+  listExpiringFunds,
   parseFunds,
   previewTransfer,
   sponsorCsv,
@@ -170,6 +171,29 @@ test("subtracts net restricted allocations and reports negative or missing reser
     unrestricted: null,
     status: "missing-balance",
   });
+});
+
+test("sorts expirations by remaining days, including the last eligible day", () => {
+  const result = listExpiringFunds(
+    [
+      { ...fund, id: "later", end: "2026-01-03" },
+      { ...fund, id: "last-day", end: jan },
+      { ...fund, id: "past", end: "2025-12-31" },
+      { ...fund, id: "open", end: undefined },
+    ],
+    jan,
+  );
+  expect(
+    result.expiring.map(({ fund: item, remainingDays }) => [
+      item.id,
+      remainingDays,
+    ]),
+  ).toEqual([
+    ["past", -1],
+    ["last-day", 0],
+    ["later", 2],
+  ]);
+  expect(result.openEnded.map((item) => item.id)).toEqual(["open"]);
 });
 
 test("paired preview preserves exact balances and original records", () => {

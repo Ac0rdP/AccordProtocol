@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import { RestrictedFunds } from "./RestrictedFunds";
 import { downloadCsv } from "../lib/analytics";
@@ -30,6 +30,22 @@ test("surfaces a negative unrestricted reserve from synthetic balances", () => {
   );
   expect(screen.getByText(/Negative unrestricted reserves/)).toBeTruthy();
   expect(screen.getByText("-500 USDC")).toBeTruthy();
+});
+
+test("separates dated restrictions from open-ended restrictions", () => {
+  render(<RestrictedFunds />);
+  expect(
+    within(
+      screen.getByRole("list", {
+        name: "Restrictions sorted by remaining days",
+      }),
+    ).getByText("Training grants"),
+  ).toBeTruthy();
+  expect(
+    within(
+      screen.getByRole("list", { name: "Open-ended restrictions" }),
+    ).getByText("Travel assistance"),
+  ).toBeTruthy();
 });
 
 test("reviews documentation, exports a single fund and previews both sides", () => {
