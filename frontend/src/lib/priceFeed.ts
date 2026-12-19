@@ -73,3 +73,48 @@ export function formatFreshness(updatedAt: number, now: number = Date.now()): st
   if (mins < 60) return `${mins} min ago`;
   return `${Math.round(mins / 60)} h ago`;
 }
+
+export type HistoricalRate = {
+  token: string;
+  /** Reporting currency code, e.g. "USD". */
+  currency: string;
+  /** Currency units per one token unit. */
+  rate: number;
+  /** Unix ms timestamp the quote was observed. */
+  observedAt: number;
+  /** Identifier of the pricing source. */
+  source: string;
+};
+
+export type RateBook = Record<string, HistoricalRate[]>;
+
+function rateKey(token: string, currency: string): string {
+  return `${token.toUpperCase()}/${currency.toUpperCase()}`;
+}
+
+/**
+ * Reads dated token-to-currency quotes with source identifiers. Nonpositive
+ * rates and conflicting observations (same pair, time and source, different
+ * rate) are rejected.
+ */
+export function importHistoricalRates(rows: HistoricalRate[]): RateBook {
+  const book: RateBook = {};
+  for (const row of rows) {
+    if (!row.source) throw new Error("Rate is missing a source identifier");
+    if (!Number.isFinite(row.rate) || row.rate <= 0) {
+      throw new Error(`Nonpositive rate for ${row.token}/${row.currency}`);
+    }
+    const key = rateKey(row.token, row.currency);
+    const list = (book[key] ??= []);
+    const clash = list.find((r) => r.observedAt === row.observedAt && r.source === row.source);
+    if (clash) {
+      if (clash.rate !== row.rate) {
+        throw new Error(`Conflicting observations for ${key} at ${row.observedAt} from ${row.source}`);
+      }
+      continue;
+    }
+    list.push({ ...row, token: row.token.toUpperCase(), currency: row.currency.toUpperCase() });
+  }
+  for (const list of Object.values(book)) list.sort((a, b) => a.observedAt - b.observedAt);
+  return book;
+}
