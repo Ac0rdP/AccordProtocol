@@ -2,7 +2,7 @@
 type RecordBase = { id: string; date: string; amount: string };
 type Activity = RecordBase &
   (
-    | { kind: "allocation"; source: string }
+    | { kind: "allocation"; source: string; depositId?: string }
     | { kind: "payment"; source: string; evidence: Record<string, string> }
     | {
         kind: "transfer in" | "transfer out";
@@ -22,6 +22,28 @@ export type Fund = {
   activity: Activity[];
 };
 
+export type DepositReference = {
+  id: string;
+  treasury: string;
+  token: string;
+  date: string;
+  amount: string;
+  source: string;
+};
+
+export type DepositSplit = { fundId: string; amount: string };
+
+export type ExecutedProposalPayment = {
+  proposalId: string;
+  status: "executed";
+  treasury: string;
+  token: string;
+  date: string;
+  amount: string;
+  source: string;
+  evidence: Record<string, string>;
+};
+
 function day(value: string) {
   if (
     !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
@@ -31,13 +53,14 @@ function day(value: string) {
   }
 }
 
-function units(value: string) {
+function units(value: string, allowZero = false) {
   if (typeof value !== "string" || !/^\d+(\.\d{1,7})?$/.test(value)) {
     throw new Error("Enter a token amount with up to seven decimal places.");
   }
   const [whole, fraction = ""] = value.split(".");
   const amount = BigInt(whole + fraction.padEnd(7, "0"));
-  if (amount <= 0n) throw new Error("Amount must be positive.");
+  if (amount === 0n && !allowZero)
+    throw new Error("Amount must be positive.");
   return amount;
 }
 
@@ -130,6 +153,201 @@ export function timeline(fund: Fund) {
             )
           : [],
     }));
+}
+
+export function allocateDeposit(
+  funds: Fund[],
+  deposit: DepositReference,
+  splits: DepositSplit[],
+): Fund[] {
+  for (const field of [
+    deposit.id,
+    deposit.treasury,
+    deposit.token,
+    deposit.amount,
+    deposit.source,
+  ])
+    required(field);
+  day(deposit.date);
+  const depositAmount = units(deposit.amount);
+  if (new URL(deposit.source).protocol !== "https:")
+    throw new Error("Use HTTPS source links.");
+  if (!Array.isArray(splits) || splits.length === 0)
+    throw new Error("Allocate the deposit to at least one fund.");
+
+  const priorAllocations = funds.flatMap((fund) =>
+    fund.activity.filter(
+      (record) => record.kind === "allocation" && record.depositId === deposit.id,
+    ),
+  );
+  const allocated = priorAllocations.reduce(
+    (total, record) => total + units(record.amount),
+    0n,
+  );
+  if (allocated > depositAmount)
+    throw new Error("Existing allocations exceed the deposit amount.");
+  const seenFunds = new Set<string>();
+  const additions = new Map<string, Activity>();
+  let newAmount = 0n;
+  for (const split of splits) {
+    const fund = funds.find((item) => item.id === split.fundId);
+    if (!fund || fund.treasury !== deposit.treasury || fund.token !== deposit.token)
+      throw new Error("Choose funds in the deposit's treasury and token.");
+    if (seenFunds.has(fund.id))
+      throw new Error("A deposit can only be split once per fund.");
+    seenFunds.add(fund.id);
+    const amount = units(split.amount);
+    newAmount += amount;
+    if (allocated + newAmount > depositAmount)
+      throw new Error("Allocations cannot exceed the deposit amount.");
+    const id = `deposit:${deposit.id}:${fund.id}`;
+    if (fund.activity.some((record) => record.id === id))
+      throw new Error("This deposit is already allocated to that fund.");
+    additions.set(fund.id, {
+      id,
+      date: deposit.date,
+      amount: split.amount,
+      kind: "allocation",
+      source: deposit.source,
+      depositId: deposit.id,
+    });
+  }
+
+  return funds.map((fund) => {
+    const record = additions.get(fund.id);
+    return record ? { ...fund, activity: [...fund.activity, record] } : fund;
+  });
+}
+
+export function assignProposalSpending(
+  fund: Fund,
+  proposal: ExecutedProposalPayment,
+): Fund {
+  if (proposal.status !== "executed")
+    throw new Error("Only executed proposals can be assigned.");
+  if (proposal.treasury !== fund.treasury || proposal.token !== fund.token)
+    throw new Error("Proposal must match the fund treasury and token.");
+  required(proposal.proposalId);
+  required(proposal.source);
+  day(proposal.date);
+  units(proposal.amount);
+  if (new URL(proposal.source).protocol !== "https:")
+    throw new Error("Use HTTPS source links.");
+  if (
+    !proposal.evidence ||
+    typeof proposal.evidence !== "object" ||
+    Array.isArray(proposal.evidence) ||
+    Object.values(proposal.evidence).some((value) => typeof value !== "string")
+  ) {
+    throw new Error("Provide payment evidence as a map of descriptions to references.");
+  }
+  if (fund.activity.some((record) => record.id === proposal.proposalId))
+    throw new Error("This proposal is already assigned to the fund.");
+  return {
+    ...fund,
+    activity: [
+      ...fund.activity,
+      {
+        id: proposal.proposalId,
+        kind: "payment",
+        date: proposal.date,
+        amount: proposal.amount,
+        source: proposal.source,
+        evidence: proposal.evidence,
+      },
+    ],
+  };
+}
+
+export type ObservedBalance = {
+  treasury: string;
+  token: string;
+  amount: string;
+};
+
+export type UnrestrictedReserve = {
+  treasury: string;
+  token: string;
+  observed: bigint | null;
+  restricted: bigint;
+  unrestricted: bigint | null;
+  status: "available" | "negative" | "missing-balance";
+};
+
+export function calculateUnrestrictedReserves(
+  funds: Fund[],
+  balances: ObservedBalance[],
+  asOf: string,
+): UnrestrictedReserve[] {
+  day(asOf);
+  const scopes = new Map<string, { treasury: string; token: string }>();
+  const observed = new Map<string, bigint>();
+  for (const balance of balances) {
+    required(balance.treasury);
+    required(balance.token);
+    const key = JSON.stringify([balance.treasury, balance.token]);
+    if (observed.has(key))
+      throw new Error("Provide only one observed balance per treasury and token.");
+    observed.set(key, units(balance.amount, true));
+    scopes.set(key, { treasury: balance.treasury, token: balance.token });
+  }
+  const restricted = new Map<string, bigint>();
+  for (const fund of funds) {
+    const key = JSON.stringify([fund.treasury, fund.token]);
+    scopes.set(key, { treasury: fund.treasury, token: fund.token });
+    const outstanding = statement(fund, "0001-01-01", asOf).closing;
+    restricted.set(key, (restricted.get(key) ?? 0n) + outstanding);
+  }
+  return [...scopes.entries()].map(([key, scope]) => {
+    const observedAmount = observed.get(key) ?? null;
+    const restrictedAmount = restricted.get(key) ?? 0n;
+    const unrestricted =
+      observedAmount === null ? null : observedAmount - restrictedAmount;
+    return {
+      ...scope,
+      observed: observedAmount,
+      restricted: restrictedAmount,
+      unrestricted,
+      status:
+        unrestricted === null
+          ? "missing-balance"
+          : unrestricted < 0n
+            ? "negative"
+            : "available",
+    };
+  });
+}
+
+export type ExpiringFund = { fund: Fund; remainingDays: number };
+
+export function listExpiringFunds(funds: Fund[], asOf: string): {
+  expiring: ExpiringFund[];
+  openEnded: Fund[];
+} {
+  day(asOf);
+  const asOfTime = Date.parse(`${asOf}T00:00:00.000Z`);
+  const expiring: ExpiringFund[] = [];
+  const openEnded: Fund[] = [];
+  for (const fund of funds) {
+    if (fund.end === undefined) {
+      openEnded.push(fund);
+      continue;
+    }
+    day(fund.end);
+    expiring.push({
+      fund,
+      remainingDays: Math.floor(
+        (Date.parse(`${fund.end}T00:00:00.000Z`) - asOfTime) / 86_400_000,
+      ),
+    });
+  }
+  expiring.sort(
+    (left, right) =>
+      left.remainingDays - right.remainingDays ||
+      left.fund.id.localeCompare(right.fund.id),
+  );
+  openEnded.sort((left, right) => left.id.localeCompare(right.id));
+  return { expiring, openEnded };
 }
 
 export function statement(fund: Fund, start: string, end: string) {

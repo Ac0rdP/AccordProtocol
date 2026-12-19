@@ -44,10 +44,10 @@ jobs:
           node-version: 20
       - name: Install from the lockfile without running install scripts
         working-directory: ${{ matrix.dir }}
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --fetch-retries=5 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=10000
       - name: Verify registry signatures and provenance attestations
         working-directory: ${{ matrix.dir }}
-        run: npm audit signatures
+        run: npm audit signatures --fetch-retries=5 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=10000
 
   cargo-sources:
     name: Cargo sources and lockfile

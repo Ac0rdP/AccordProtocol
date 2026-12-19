@@ -1,5 +1,5 @@
 import { RestrictedFunds } from "../components/RestrictedFunds";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { jsPDF } from "jspdf";
 import { StatCard } from "../components/StatCard";
 import { SpendByCategoryChart } from "../components/SpendByCategoryChart";
@@ -23,6 +23,14 @@ import {
   type TreasuryFlowPoint,
 } from "../lib/analytics";
 import { getSavedViews, removeSavedView, saveView, type SavedView } from "../lib/savedViews";
+import {
+  allocateExecutedProposal,
+  compareDepartmentBudgetRevisions,
+  findUncategorizedDepartmentSpending,
+  saveDepartmentBudgetRevision,
+  type DepartmentAllocation,
+  type DepartmentBudgetRevision,
+} from "../lib/forecast";
 import type {
   AnalyticsAmount,
   AnalyticsGranularity,
@@ -31,6 +39,7 @@ import type {
   OwnerSpendBucket,
   ProposalCategory,
   TreasuryFlowBucket,
+  Proposal,
 } from "../types/accord";
 
 const CATEGORY_OPTIONS: { key: CategoryFilter; label: string }[] = [
@@ -80,6 +89,127 @@ function toSpendByOwner(rows: OwnerSpendBucket[]): SpendByOwner[] {
     total: Number(row.total) || 0,
     count: row.count,
   }));
+}
+
+const SYNTHETIC_PROPOSAL: Proposal = {
+  id: 1169,
+  kind: "transfer",
+  to: "GSYNTHETIC",
+  amount: "100",
+  rawAmount: "1000000000",
+  token: "XLM",
+  description: "Synthetic department payment",
+  approvals: 2,
+  threshold: 2,
+  status: "executed",
+  deadline: "2026-01-01",
+  deadlineTs: 1767225600,
+  createdAt: "2026-01-01",
+  proposer: "GSYNTHETIC",
+  userHasApproved: false,
+  approverAddresses: [],
+};
+
+const SYNTHETIC_REVISIONS: DepartmentBudgetRevision[] = [
+  {
+    treasury: "synthetic-treasury",
+    token: "XLM",
+    effectiveAt: "2026-01-01",
+    entries: [
+      { department: "Engineering", amount: "1000" },
+      { department: "Operations", amount: "500" },
+    ],
+  },
+  {
+    treasury: "synthetic-treasury",
+    token: "XLM",
+    effectiveAt: "2026-02-01",
+    entries: [
+      { department: "Engineering", amount: "1200" },
+      { department: "People", amount: "300" },
+    ],
+  },
+];
+
+function DepartmentBudgetTools() {
+  const [allocations, setAllocations] = useState<DepartmentAllocation[]>([]);
+  const [centerA, setCenterA] = useState("Engineering");
+  const [centerB, setCenterB] = useState("Operations");
+  const [amountA, setAmountA] = useState("600000000");
+  const [amountB, setAmountB] = useState("400000000");
+  const [allocationError, setAllocationError] = useState<string | null>(null);
+  const [revisions] = useState(() =>
+    SYNTHETIC_REVISIONS.reduce(
+      (current, revision) => saveDepartmentBudgetRevision(current, revision),
+      [] as DepartmentBudgetRevision[],
+    ),
+  );
+
+  const uncategorized = useMemo(
+    () => findUncategorizedDepartmentSpending([SYNTHETIC_PROPOSAL], allocations),
+    [allocations],
+  );
+  const revisionDiff = useMemo(
+    () => compareDepartmentBudgetRevisions(revisions[0], revisions[1]),
+    [revisions],
+  );
+
+  const allocate = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    try {
+      setAllocations(
+        allocateExecutedProposal("synthetic-treasury", SYNTHETIC_PROPOSAL, [
+          { department: centerA, amount: amountA },
+          { department: centerB, amount: amountB },
+        ]),
+      );
+      setAllocationError(null);
+    } catch (error) {
+      setAllocationError(error instanceof Error ? error.message : "Could not allocate proposal");
+    }
+  };
+
+  return (
+    <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-6 mb-6" aria-labelledby="department-budgets-title">
+      <h3 id="department-budgets-title" className="font-semibold text-sm sm:text-base">Department budgets</h3>
+      <p className="mt-1 text-xs text-zinc-400">Synthetic fixture only. Planning records never change live treasury limits.</p>
+
+      <form onSubmit={allocate} className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
+        <label className="text-xs text-zinc-300">
+          Center A and base units
+          <div className="mt-1 flex">
+            <input aria-label="Center A" value={centerA} onChange={(event) => setCenterA(event.target.value)} className="w-1/2 rounded-l border border-zinc-700 bg-zinc-950 px-2 py-2" />
+            <input aria-label="Center A base units" inputMode="numeric" value={amountA} onChange={(event) => setAmountA(event.target.value)} className="w-1/2 rounded-r border border-l-0 border-zinc-700 bg-zinc-950 px-2 py-2" />
+          </div>
+        </label>
+        <label className="text-xs text-zinc-300">
+          Center B and base units
+          <div className="mt-1 flex">
+            <input aria-label="Center B" value={centerB} onChange={(event) => setCenterB(event.target.value)} className="w-1/2 rounded-l border border-zinc-700 bg-zinc-950 px-2 py-2" />
+            <input aria-label="Center B base units" inputMode="numeric" value={amountB} onChange={(event) => setAmountB(event.target.value)} className="w-1/2 rounded-r border border-l-0 border-zinc-700 bg-zinc-950 px-2 py-2" />
+          </div>
+        </label>
+        <button type="submit" className="self-end rounded bg-emerald-700 px-3 py-2 text-xs text-white">Allocate proposal #1169</button>
+      </form>
+      {allocationError && <p role="alert" className="mt-2 text-xs text-red-400">{allocationError}</p>}
+
+      <div className="mt-4 grid gap-4 sm:grid-cols-2 text-xs">
+        <div>
+          <h4 className="font-medium text-zinc-200">Uncategorized executed transfers</h4>
+          {uncategorized.length === 0
+            ? <p className="mt-1 text-zinc-400">No uncategorized transfers.</p>
+            : uncategorized.map((proposal) => <p key={proposal.id} className="mt-1 text-amber-300">Proposal #{proposal.id}: {proposal.amount} {proposal.token}</p>)}
+        </div>
+        <div>
+          <h4 className="font-medium text-zinc-200">Budget revision diff</h4>
+          <p className="mt-1 text-zinc-400">{revisionDiff.from} to {revisionDiff.to}</p>
+          {revisionDiff.additions.map((entry) => <p key={`add-${entry.department}`} className="text-emerald-300">+ {entry.department}: {entry.amount}</p>)}
+          {revisionDiff.removals.map((entry) => <p key={`remove-${entry.department}`} className="text-red-300">- {entry.department}: {entry.amount}</p>)}
+          {revisionDiff.changed.map((entry) => <p key={`change-${entry.department}`} className="text-amber-300">{entry.department}: {entry.fromAmount} → {entry.toAmount}</p>)}
+        </div>
+      </div>
+    </section>
+  );
 }
 
 /**
@@ -358,6 +488,7 @@ export function AnalyticsPage() {
         error={error}
         onRetry={refresh}
       />
+      <DepartmentBudgetTools />
       <RestrictedFunds />
     </>
   );

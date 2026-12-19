@@ -1,6 +1,10 @@
 import { expect, test } from "vitest";
 import {
+  allocateDeposit,
+  assignProposalSpending,
+  calculateUnrestrictedReserves,
   displayUnits,
+  listExpiringFunds,
   parseFunds,
   previewTransfer,
   sponsorCsv,
@@ -33,6 +37,164 @@ const fund: Fund = {
   ],
 };
 const target: Fund = { ...fund, id: "B", activity: [] };
+
+test("splits a synthetic deposit across same-token funds without exceeding it", () => {
+  const funds = [
+    { ...fund, id: "R", activity: [] },
+    { ...fund, id: "S", activity: [] },
+  ];
+  const deposit = {
+    id: "bank-deposit-1",
+    treasury: "demo",
+    token: "USDC",
+    date: feb,
+    amount: "10",
+    source,
+  };
+  const result = allocateDeposit(
+    funds,
+    deposit,
+    [
+      { fundId: "R", amount: "6.25" },
+      { fundId: "S", amount: "3.75" },
+    ],
+  );
+  expect(result.map((item) => item.activity.map((row) => row.amount))).toEqual([
+    ["6.25"],
+    ["3.75"],
+  ]);
+  expect(result[0].activity[0]).toMatchObject({
+    depositId: deposit.id,
+    source,
+  });
+  expect(() =>
+    allocateDeposit(funds, deposit, [
+      { fundId: "R", amount: "6" },
+      { fundId: "S", amount: "4.0000001" },
+    ]),
+  ).toThrow(/exceed the deposit/);
+  const firstSplit = allocateDeposit(funds, deposit, [
+    { fundId: "R", amount: "6" },
+  ]);
+  expect(() =>
+    allocateDeposit(firstSplit, deposit, [{ fundId: "S", amount: "5" }]),
+  ).toThrow(/exceed the deposit/);
+});
+
+test("rejects deposit splits across tokens or treasuries", () => {
+  const deposit = {
+    id: "bank-deposit-2",
+    treasury: "demo",
+    token: "USDC",
+    date: feb,
+    amount: "10",
+    source,
+  };
+  expect(() =>
+    allocateDeposit([fund, { ...target, token: "XLM" }], deposit, [
+      { fundId: "B", amount: "1" },
+    ]),
+  ).toThrow(/treasury and token/);
+  expect(() =>
+    allocateDeposit([fund, { ...target, treasury: "other" }], deposit, [
+      { fundId: "B", amount: "1" },
+    ]),
+  ).toThrow(/treasury and token/);
+});
+
+test("assigns executed proposal payments and flags dates outside a fund period", () => {
+  const payment = {
+    proposalId: "proposal-42",
+    status: "executed" as const,
+    treasury: fund.treasury,
+    token: fund.token,
+    date: feb,
+    amount: "2.5",
+    source,
+    evidence: { Receipt: "receipt-42" },
+  };
+  const assigned = assignProposalSpending(
+    { ...fund, end: jan, activity: [] },
+    payment,
+  );
+  expect(timeline(assigned)[0]).toMatchObject({
+    id: payment.proposalId,
+    kind: "payment",
+    outsidePeriod: true,
+  });
+  expect(() =>
+    assignProposalSpending({ ...fund, token: "XLM" }, payment),
+  ).toThrow(/treasury and token/);
+  expect(() =>
+    assignProposalSpending({ ...fund, treasury: "other" }, payment),
+  ).toThrow(/treasury and token/);
+});
+
+test("subtracts net restricted allocations and reports negative or missing reserves", () => {
+  const restrictedFund: Fund = {
+    ...fund,
+    activity: [
+      { id: "reserve-alloc", kind: "allocation", date: jan, amount: "200", source },
+      {
+        id: "reserve-payment",
+        kind: "payment",
+        date: feb,
+        amount: "50",
+        source,
+        evidence: {},
+      },
+    ],
+  };
+  expect(
+    calculateUnrestrictedReserves(
+      [restrictedFund],
+      [{ treasury: fund.treasury, token: fund.token, amount: "1000" }],
+      feb,
+    )[0],
+  ).toMatchObject({
+    observed: 10000000000n,
+    restricted: 1500000000n,
+    unrestricted: 8500000000n,
+    status: "available",
+  });
+  expect(
+    calculateUnrestrictedReserves(
+      [restrictedFund],
+      [{ treasury: fund.treasury, token: fund.token, amount: "100" }],
+      feb,
+    )[0],
+  ).toMatchObject({ unrestricted: -500000000n, status: "negative" });
+  expect(
+    calculateUnrestrictedReserves([restrictedFund], [], feb)[0],
+  ).toMatchObject({
+    observed: null,
+    unrestricted: null,
+    status: "missing-balance",
+  });
+});
+
+test("sorts expirations by remaining days, including the last eligible day", () => {
+  const result = listExpiringFunds(
+    [
+      { ...fund, id: "later", end: "2026-01-03" },
+      { ...fund, id: "last-day", end: jan },
+      { ...fund, id: "past", end: "2025-12-31" },
+      { ...fund, id: "open", end: undefined },
+    ],
+    jan,
+  );
+  expect(
+    result.expiring.map(({ fund: item, remainingDays }) => [
+      item.id,
+      remainingDays,
+    ]),
+  ).toEqual([
+    ["past", -1],
+    ["last-day", 0],
+    ["later", 2],
+  ]);
+  expect(result.openEnded.map((item) => item.id)).toEqual(["open"]);
+});
 
 test("paired preview preserves exact balances and original records", () => {
   const [a, b] = previewTransfer(fund, target, "9.0000001", feb, " Travel ");

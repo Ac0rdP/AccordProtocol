@@ -1,4 +1,4 @@
-import type { RecurringSchedule } from "../types/accord";
+import type { Proposal, RecurringSchedule } from "../types/accord";
 
 export type ProjectedOutflowPoint = {
   month: string;
@@ -44,9 +44,58 @@ export type ForecastShortfall = {
 export type FundingProjectionOptions = {
   startDate: Date;
   months: number;
-  openingBalances: Record<string, string>;
+  openingBalances?: Record<string, string>;
   deposits?: ForecastDeposit[];
   minimumReserves?: Record<string, string>;
+};
+
+export type DepartmentBudgetEntry = {
+  department: string;
+  amount: string;
+};
+
+export type DepartmentBudgetRevision = {
+  treasury: string;
+  token: string;
+  effectiveAt: string;
+  entries: DepartmentBudgetEntry[];
+};
+
+export type DepartmentBudgetDiff = {
+  treasury: string;
+  token: string;
+  from: string;
+  to: string;
+  additions: DepartmentBudgetEntry[];
+  removals: DepartmentBudgetEntry[];
+  changed: Array<{
+    department: string;
+    fromAmount: string;
+    toAmount: string;
+  }>;
+};
+
+export type DepartmentAllocation = {
+  treasury: string;
+  token: string;
+  proposalId: number;
+  department: string;
+  amount: string;
+};
+
+export type ForecastAssumptionSheet = {
+  startDate: string;
+  endDate: string;
+  startingBalances: Array<{
+    token: string;
+    amount: string | null;
+  }>;
+  includedSchedules: Array<{
+    id: number;
+    token: string;
+    amount: string;
+  }>;
+  unavailableInputs: string[];
 };
 
 export type FundingProjection = {
@@ -131,6 +180,189 @@ function parseDateOnly(value: string, label: string): number {
     throw new RangeError(`${label} must be a valid YYYY-MM-DD date`);
   }
   return timestamp;
+}
+
+function parseBaseUnits(value: string, label: string): bigint {
+  if (!/^\d+$/.test(value)) {
+    throw new RangeError(`${label} must be a non-negative whole-number base-unit amount`);
+  }
+  return BigInt(value);
+}
+
+function proposalBaseUnits(proposal: Proposal): bigint {
+  if (proposal.rawAmount !== undefined) {
+    return parseBaseUnits(proposal.rawAmount, `Proposal #${proposal.id} raw amount`);
+  }
+  const amount = parseExactDecimal(proposal.amount, `Proposal #${proposal.id} amount`);
+  return rescale(amount, 7);
+}
+
+export function allocateExecutedProposal(
+  treasury: string,
+  proposal: Proposal,
+  allocations: Array<{ department: string; amount: string }>,
+): DepartmentAllocation[] {
+  if (!treasury.trim()) throw new RangeError("Treasury is required");
+  if (proposal.status !== "executed" || proposal.kind !== "transfer") {
+    throw new RangeError("Only executed transfer proposals can be allocated");
+  }
+
+  const payment = proposalBaseUnits(proposal);
+  let allocated = 0n;
+  const records = allocations.map((allocation, index) => {
+    if (!allocation.department.trim()) {
+      throw new RangeError(`Department ${index + 1} is required`);
+    }
+    const amount = parseBaseUnits(
+      allocation.amount,
+      `Department ${allocation.department} allocation`,
+    );
+    allocated += amount;
+    return {
+      treasury,
+      token: proposal.tokenAddress ?? proposal.token,
+      proposalId: proposal.id,
+      department: allocation.department,
+      amount: amount.toString(),
+    };
+  });
+
+  if (allocated !== payment) {
+    throw new RangeError(
+      `Allocation sum ${allocated} does not match proposal payment ${payment}`,
+    );
+  }
+  return records;
+}
+
+export function findUncategorizedDepartmentSpending(
+  proposals: Proposal[],
+  allocations: DepartmentAllocation[],
+): Proposal[] {
+  const allocatedProposalIds = new Set(
+    allocations.map((allocation) => allocation.proposalId),
+  );
+  return proposals.filter((proposal) =>
+    proposal.status === "executed" &&
+    proposal.kind === "transfer" &&
+    !allocatedProposalIds.has(proposal.id),
+  );
+}
+
+export function saveDepartmentBudgetRevision(
+  revisions: DepartmentBudgetRevision[],
+  revision: DepartmentBudgetRevision,
+): DepartmentBudgetRevision[] {
+  if (!revision.treasury.trim() || !revision.token.trim()) {
+    throw new RangeError("Treasury and token are required");
+  }
+  parseDateOnly(revision.effectiveAt, "Budget revision date");
+  const entries = revision.entries.map((entry) => {
+    if (!entry.department.trim()) throw new RangeError("Department is required");
+    parseExactDecimal(entry.amount, `${entry.department} budget`);
+    return { department: entry.department, amount: entry.amount };
+  });
+  return [
+    ...revisions.map((existing) => ({
+      ...existing,
+      entries: existing.entries.map((entry) => ({ ...entry })),
+    })),
+    { ...revision, entries },
+  ];
+}
+
+export function compareDepartmentBudgetRevisions(
+  from: DepartmentBudgetRevision,
+  to: DepartmentBudgetRevision,
+): DepartmentBudgetDiff {
+  if (from.treasury !== to.treasury || from.token !== to.token) {
+    throw new RangeError("Budget revisions must belong to the same treasury and token");
+  }
+  parseDateOnly(from.effectiveAt, "From revision date");
+  parseDateOnly(to.effectiveAt, "To revision date");
+  if (to.effectiveAt < from.effectiveAt) {
+    throw new RangeError("To revision must not predate the from revision");
+  }
+
+  const before = new Map(from.entries.map((entry) => [entry.department, entry.amount]));
+  const after = new Map(to.entries.map((entry) => [entry.department, entry.amount]));
+  const additions: DepartmentBudgetEntry[] = [];
+  const removals: DepartmentBudgetEntry[] = [];
+  const changed: DepartmentBudgetDiff["changed"] = [];
+
+  for (const [department, amount] of [...after.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const previous = before.get(department);
+    if (previous === undefined) additions.push({ department, amount });
+    else if (previous !== amount) {
+      changed.push({ department, fromAmount: previous, toAmount: amount });
+    }
+  }
+  for (const [department, amount] of [...before.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (!after.has(department)) removals.push({ department, amount });
+  }
+
+  return {
+    treasury: from.treasury,
+    token: from.token,
+    from: from.effectiveAt,
+    to: to.effectiveAt,
+    additions,
+    removals,
+    changed,
+  };
+}
+
+export function buildForecastAssumptionSheet(
+  schedules: RecurringSchedule[],
+  options: FundingProjectionOptions,
+): ForecastAssumptionSheet {
+  const horizon = projectionHorizon(options.startDate, options.months);
+  const balances = options.openingBalances ?? {};
+  const tokens = new Set([
+    ...Object.keys(balances),
+    ...schedules.map((schedule) => schedule.token ?? "XLM"),
+  ]);
+  const unavailableInputs: string[] = [];
+  const startingBalances = [...tokens].sort().map((token) => {
+    const amount = balances[token];
+    if (amount === undefined) {
+      unavailableInputs.push(`Starting balance for ${token} is unavailable`);
+      return { token, amount: null };
+    }
+    try {
+      parseExactDecimal(amount, `${token} starting balance`);
+      return { token, amount };
+    } catch {
+      unavailableInputs.push(`Starting balance for ${token} is invalid`);
+      return { token, amount: null };
+    }
+  });
+
+  const includedSchedules = schedules.flatMap((schedule) => {
+    try {
+      if (schedule.status !== "active") return [];
+      if (!Number.isFinite(schedule.interval) || (schedule.interval ?? 0) <= 0) {
+        throw new RangeError("Invalid interval");
+      }
+      parseExactDecimal(schedule.amount, `Schedule ${schedule.id} amount`);
+      return [{
+        id: schedule.id,
+        token: schedule.token ?? "XLM",
+        amount: schedule.amount,
+      }];
+    } catch {
+      unavailableInputs.push(`Schedule ${schedule.id} input is unavailable`);
+      return [];
+    }
+  });
+
+  return {
+    startDate: dateOnly(horizon.start),
+    endDate: dateOnly(horizon.end),
+    startingBalances,
+    includedSchedules,
+    unavailableInputs,
+  };
 }
 
 type ScheduledOutflow = ForecastOutflowObservation & {
@@ -263,7 +495,7 @@ function projectFunding(
 
   const balances = new Map<string, ExactDecimal>();
   const reserves = new Map<string, ExactDecimal>();
-  for (const [token, amount] of Object.entries(options.openingBalances)) {
+  for (const [token, amount] of Object.entries(options.openingBalances ?? {})) {
     if (!token.trim()) throw new RangeError("Opening balance token is required");
     balances.set(token, parseExactDecimal(amount, `${token} opening balance`));
   }
@@ -317,7 +549,7 @@ export function computeFundingProjection(
 ): FundingProjection {
   return projectFunding(schedules.map((schedule) => ({ ...schedule })), {
     ...options,
-    openingBalances: { ...options.openingBalances },
+    openingBalances: { ...(options.openingBalances ?? {}) },
     deposits: (options.deposits ?? []).map((deposit) => ({ ...deposit })),
     minimumReserves: { ...options.minimumReserves },
   });
