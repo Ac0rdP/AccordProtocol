@@ -83,6 +83,135 @@ export type DepartmentAllocation = {
   amount: string;
 };
 
+export type DepartmentBudgetUsage = {
+  treasury: string;
+  token: string;
+  department: string;
+  budget: string;
+  actual: string;
+  committed: string;
+};
+
+export type DepartmentBudgetUtilization = DepartmentBudgetUsage & {
+  remaining: string;
+  actualPercent: number;
+  committedPercent: number;
+};
+
+export type AssignedDepartmentTransfer = DepartmentAllocation & {
+  status: "pending" | "executed";
+};
+
+export type DepartmentRollover = {
+  sourcePeriod: string;
+  targetPeriod: string;
+  treasury: string;
+  token: string;
+  department: string;
+  amount: string;
+};
+
+function divideExact(numerator: ExactDecimal, denominator: ExactDecimal): number {
+  if (denominator.units === 0n) return 0;
+  return Number(numerator.units) / Number(denominator.units) * 10 ** (denominator.scale - numerator.scale);
+}
+
+export function computeDepartmentBudgetUtilization(
+  usages: DepartmentBudgetUsage[],
+): DepartmentBudgetUtilization[] {
+  return usages.map((usage) => {
+    if (!usage.treasury.trim() || !usage.token.trim() || !usage.department.trim()) {
+      throw new RangeError("Treasury, token, and department are required");
+    }
+    const budget = parseExactDecimal(usage.budget, "Budget");
+    const actual = parseExactDecimal(usage.actual, "Actual spending");
+    const committed = parseExactDecimal(usage.committed, "Committed spending");
+    const remaining = subtractExact(subtractExact(budget, actual), committed);
+    return {
+      ...usage,
+      remaining: formatExactDecimal(remaining),
+      actualPercent: budget.units === 0n ? (actual.units > 0n ? Infinity : 0) : divideExact(actual, budget) * 100,
+      committedPercent: budget.units === 0n ? (committed.units > 0n ? Infinity : 0) : divideExact(committed, budget) * 100,
+    };
+  });
+}
+
+/** Builds usage for one treasury/token revision. Executed allocations supersede their
+ * pending assignment by proposal and department, so execution never counts twice. */
+export function buildDepartmentBudgetUsage(
+  revision: DepartmentBudgetRevision,
+  actuals: DepartmentAllocation[],
+  assignedTransfers: AssignedDepartmentTransfer[],
+): DepartmentBudgetUsage[] {
+  const inScope = (row: DepartmentAllocation) => row.treasury === revision.treasury && row.token === revision.token;
+  const actualKeys = new Set(actuals.filter(inScope).map((row) => `${row.proposalId}|${row.department}`));
+  return revision.entries.map((entry) => {
+    let actual = zeroExact();
+    let committed = zeroExact();
+    for (const row of actuals.filter((item) => inScope(item) && item.department === entry.department)) {
+      actual = addExact(actual, parseExactDecimal(row.amount, "Department actual"));
+    }
+    for (const row of assignedTransfers.filter((item) => inScope(item) && item.department === entry.department && item.status === "pending" && !actualKeys.has(`${item.proposalId}|${item.department}`))) {
+      committed = addExact(committed, parseExactDecimal(row.amount, "Department commitment"));
+    }
+    return { treasury: revision.treasury, token: revision.token, department: entry.department, budget: entry.amount, actual: formatExactDecimal(actual), committed: formatExactDecimal(committed) };
+  });
+}
+
+export function reallocateDepartmentBudget(
+  revision: DepartmentBudgetRevision,
+  fromDepartment: string,
+  toDepartment: string,
+  amount: string,
+  actualByDepartment: Record<string, string> = {},
+  committedByDepartment: Record<string, string> = {},
+): DepartmentBudgetRevision {
+  if (!fromDepartment.trim() || !toDepartment.trim() || fromDepartment === toDepartment) {
+    throw new RangeError("Choose two different budget centers");
+  }
+  const transfer = parseExactDecimal(amount, "Reallocation amount");
+  const entries = new Map(revision.entries.map((entry) => [entry.department, entry.amount]));
+  const fromBudget = parseExactDecimal(entries.get(fromDepartment) ?? "0", "Source budget");
+  const actual = parseExactDecimal(actualByDepartment[fromDepartment] ?? "0", "Source actual spending");
+  const committed = parseExactDecimal(committedByDepartment[fromDepartment] ?? "0", "Source committed spending");
+  if (compareExact(transfer, subtractExact(subtractExact(fromBudget, actual), committed)) > 0) {
+    throw new RangeError("Reallocation exceeds unused allowance");
+  }
+  const toBudget = parseExactDecimal(entries.get(toDepartment) ?? "0", "Destination budget");
+  entries.set(fromDepartment, formatExactDecimal(subtractExact(fromBudget, transfer)));
+  entries.set(toDepartment, formatExactDecimal(addExact(toBudget, transfer)));
+  return { ...revision, entries: [...entries].map(([department, entryAmount]) => ({ department, amount: entryAmount })) };
+}
+
+export function carryForwardDepartmentAllowance(
+  closed: DepartmentBudgetRevision,
+  next: DepartmentBudgetRevision,
+  department: string,
+  actual: string,
+  cap: string,
+  appliedRollovers: DepartmentRollover[] = [],
+): { revision: DepartmentBudgetRevision; rollover: DepartmentRollover | null } {
+  if (closed.treasury !== next.treasury || closed.token !== next.token) {
+    throw new RangeError("Rollover periods must use the same treasury and token");
+  }
+  if (next.effectiveAt <= closed.effectiveAt) throw new RangeError("Target period must follow the closed period");
+  const rolloverKey = `${closed.treasury}|${closed.token}|${closed.effectiveAt}|${next.effectiveAt}|${department}`;
+  if (appliedRollovers.some((item) => `${item.treasury}|${item.token}|${item.sourcePeriod}|${item.targetPeriod}|${item.department}` === rolloverKey)) {
+    return { revision: next, rollover: null };
+  }
+  const allowance = parseExactDecimal(closed.entries.find((entry) => entry.department === department)?.amount ?? "0", "Closed allowance");
+  const spent = parseExactDecimal(actual, "Closed period actual spending");
+  const rolloverCap = parseExactDecimal(cap, "Rollover cap");
+  let unused = subtractExact(allowance, spent);
+  if (unused.units < 0n) unused = zeroExact();
+  const amount = compareExact(unused, rolloverCap) < 0 ? unused : rolloverCap;
+  const entries = new Map(next.entries.map((entry) => [entry.department, entry.amount]));
+  const current = parseExactDecimal(entries.get(department) ?? "0", "Next period allowance");
+  entries.set(department, formatExactDecimal(addExact(current, amount)));
+  const rollover = { sourcePeriod: closed.effectiveAt, targetPeriod: next.effectiveAt, treasury: closed.treasury, token: closed.token, department, amount: formatExactDecimal(amount) };
+  return { revision: { ...next, entries: [...entries].map(([name, value]) => ({ department: name, amount: value })) }, rollover };
+}
+
 export type ForecastAssumptionSheet = {
   startDate: string;
   endDate: string;

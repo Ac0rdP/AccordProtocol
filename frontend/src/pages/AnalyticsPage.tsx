@@ -25,6 +25,7 @@ import {
 import { getSavedViews, removeSavedView, saveView, type SavedView } from "../lib/savedViews";
 import {
   allocateExecutedProposal,
+  computeDepartmentBudgetUtilization,
   compareDepartmentBudgetRevisions,
   findUncategorizedDepartmentSpending,
   saveDepartmentBudgetRevision,
@@ -131,6 +132,11 @@ const SYNTHETIC_REVISIONS: DepartmentBudgetRevision[] = [
   },
 ];
 
+const SYNTHETIC_BUDGET_UTILIZATION = computeDepartmentBudgetUtilization([
+  { treasury: "synthetic-treasury", token: "XLM", department: "Engineering", budget: "1200", actual: "450", committed: "200" },
+  { treasury: "synthetic-treasury", token: "XLM", department: "People", budget: "300", actual: "0", committed: "75" },
+]);
+
 function DepartmentBudgetTools() {
   const [allocations, setAllocations] = useState<DepartmentAllocation[]>([]);
   const [centerA, setCenterA] = useState("Engineering");
@@ -173,6 +179,20 @@ function DepartmentBudgetTools() {
     <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-6 mb-6" aria-labelledby="department-budgets-title">
       <h3 id="department-budgets-title" className="font-semibold text-sm sm:text-base">Department budgets</h3>
       <p className="mt-1 text-xs text-zinc-400">Synthetic fixture only. Planning records never change live treasury limits.</p>
+
+      <div className="mt-4 grid gap-3 sm:grid-cols-2" aria-label="Synthetic budget utilization">
+        {SYNTHETIC_BUDGET_UTILIZATION.map((item) => (
+          <div key={item.department} className="rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs">
+            <h4 className="font-medium text-zinc-200">{item.department} · {item.token}</h4>
+            <p className="mt-1 text-zinc-400">Allowance {item.budget} · Actual {item.actual} ({Number.isFinite(item.actualPercent) ? item.actualPercent.toFixed(1) : "Over budget"}%)</p>
+            <p className="text-zinc-400">Committed {item.committed} ({Number.isFinite(item.committedPercent) ? item.committedPercent.toFixed(1) : "Over budget"}%) · Remaining {item.remaining}</p>
+            <div className="mt-2 flex gap-1" aria-hidden="true">
+              <div className="h-2 rounded bg-sky-500" style={{ width: `${Math.min(item.actualPercent, 100)}%` }} />
+              <div className="h-2 rounded bg-amber-500" style={{ width: `${Math.min(item.committedPercent, 100)}%` }} />
+            </div>
+          </div>
+        ))}
+      </div>
 
       <form onSubmit={allocate} className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
         <label className="text-xs text-zinc-300">

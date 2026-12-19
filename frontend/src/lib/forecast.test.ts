@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { Proposal, RecurringSchedule } from "../types/accord";
 import {
   allocateExecutedProposal,
+  computeDepartmentBudgetUtilization,
+  buildDepartmentBudgetUsage,
+  reallocateDepartmentBudget,
+  carryForwardDepartmentAllowance,
   buildForecastAssumptionSheet,
   calculateFundingGapsByDate,
   compareCashPlans,
@@ -140,6 +144,39 @@ describe("department budgets", () => {
       removals: [{ department: "Operations", amount: "500" }],
       changed: [{ department: "Engineering", fromAmount: "1000", toAmount: "1200" }],
     });
+  });
+
+  it("computes remaining allowance, percentages, and safely handles zero and over-budget values", () => {
+    expect(computeDepartmentBudgetUtilization([
+      { treasury: "t", token: "XLM", department: "Engineering", budget: "100", actual: "30", committed: "20" },
+      { treasury: "t", token: "XLM", department: "Operations", budget: "0", actual: "5", committed: "0" },
+    ])).toEqual([
+      { treasury: "t", token: "XLM", department: "Engineering", budget: "100", actual: "30", committed: "20", remaining: "50", actualPercent: 30, committedPercent: 20 },
+      { treasury: "t", token: "XLM", department: "Operations", budget: "0", actual: "5", committed: "0", remaining: "-5", actualPercent: Infinity, committedPercent: 0 },
+    ]);
+  });
+
+  it("counts an assigned transfer as committed until its executed actual replaces it", () => {
+    const revision = { treasury: "t", token: "XLM", effectiveAt: "2026-01-01", entries: [{ department: "A", amount: "100" }] };
+    const assignment = { treasury: "t", token: "XLM", proposalId: 1171, department: "A", amount: "25", status: "pending" as const };
+    expect(buildDepartmentBudgetUsage(revision, [], [assignment])[0]).toMatchObject({ actual: "0", committed: "25" });
+    expect(buildDepartmentBudgetUsage(revision, [{ ...assignment, amount: "25" }], [{ ...assignment, status: "executed" }])[0]).toMatchObject({ actual: "25", committed: "0" });
+  });
+
+  it("previews a balanced reallocation and rejects spending committed allowance", () => {
+    const revision = { treasury: "t", token: "XLM", effectiveAt: "2026-01-01", entries: [{ department: "A", amount: "100" }, { department: "B", amount: "50" }] };
+    expect(reallocateDepartmentBudget(revision, "A", "B", "20", { A: "30" }, { A: "10" }).entries).toEqual([
+      { department: "A", amount: "80" }, { department: "B", amount: "70" },
+    ]);
+    expect(() => reallocateDepartmentBudget(revision, "A", "B", "61", { A: "30" }, { A: "10" })).toThrow(/unused allowance/);
+  });
+
+  it("caps rollover and makes repeating an applied rollover idempotent", () => {
+    const closed = { treasury: "t", token: "XLM", effectiveAt: "2026-01-01", entries: [{ department: "A", amount: "100" }] };
+    const next = { treasury: "t", token: "XLM", effectiveAt: "2026-02-01", entries: [{ department: "A", amount: "20" }] };
+    const first = carryForwardDepartmentAllowance(closed, next, "A", "60", "25");
+    expect(first.revision.entries[0].amount).toBe("45");
+    expect(carryForwardDepartmentAllowance(closed, first.revision, "A", "60", "25", [first.rollover!])).toEqual({ revision: first.revision, rollover: null });
   });
 });
 
