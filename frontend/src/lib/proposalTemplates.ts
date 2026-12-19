@@ -67,3 +67,460 @@ export function renameProposalTemplate(id: string, name: string): void {
 export function deleteProposalTemplate(id: string): void {
   persist(getProposalTemplates().filter((t) => t.id !== id));
 }
+
+export type PurchaseOrderLine = {
+  id: string;
+  description: string;
+  quantity: string;
+  unitPrice: string;
+};
+
+export type PurchaseOrderDraftInput = {
+  supplier: string;
+  reference: string;
+  token: string;
+  lines: PurchaseOrderLine[];
+};
+
+export type PurchaseOrderCorrection = {
+  lineId: string;
+  fromQuantity: string;
+  toQuantity: string;
+  reason: string;
+  changedAt: string;
+};
+
+export type PurchaseOrderDraft = PurchaseOrderDraftInput & {
+  id: string;
+  treasuryId: string;
+  total: string;
+  receivedQuantities: Record<string, string>;
+  corrections: PurchaseOrderCorrection[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SupplierQuote = {
+  id: string;
+  treasuryId: string;
+  supplier: string;
+  reference: string;
+  token: string;
+  validThrough: string;
+  lines: PurchaseOrderLine[];
+};
+
+export type QuoteComparison = {
+  quote: SupplierQuote;
+  comparable: boolean;
+  total: string | null;
+  missingLineIds: string[];
+  extraLineIds: string[];
+  quantityMismatchLineIds: string[];
+  rank: number | null;
+};
+
+type ExactDecimal = { units: bigint; scale: number };
+
+const PURCHASE_ORDERS_KEY = "accord_purchase_orders";
+
+function parseExactDecimal(value: string): ExactDecimal {
+  if (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value)) {
+    throw new Error("Enter a nonnegative decimal amount without separators.");
+  }
+  const [whole, fraction = ""] = value.split(".");
+  const normalizedFraction = fraction.replace(/0+$/, "");
+  return {
+    units: BigInt(whole + normalizedFraction),
+    scale: normalizedFraction.length,
+  };
+}
+
+function formatExactDecimal(value: ExactDecimal): string {
+  const digits = value.units.toString().padStart(value.scale + 1, "0");
+  if (value.scale === 0) return digits;
+  const whole = digits.slice(0, -value.scale);
+  const fraction = digits.slice(-value.scale).replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : whole;
+}
+
+function addExactDecimals(a: ExactDecimal, b: ExactDecimal): ExactDecimal {
+  const scale = Math.max(a.scale, b.scale);
+  return {
+    units:
+      a.units * 10n ** BigInt(scale - a.scale) +
+      b.units * 10n ** BigInt(scale - b.scale),
+    scale,
+  };
+}
+
+function multiplyExactDecimals(a: ExactDecimal, b: ExactDecimal): ExactDecimal {
+  return { units: a.units * b.units, scale: a.scale + b.scale };
+}
+
+function compareExactDecimals(a: ExactDecimal, b: ExactDecimal): number {
+  const scale = Math.max(a.scale, b.scale);
+  const left = a.units * 10n ** BigInt(scale - a.scale);
+  const right = b.units * 10n ** BigInt(scale - b.scale);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function calculateOrderTotal(lines: PurchaseOrderLine[]): string {
+  return formatExactDecimal(
+    lines.reduce(
+      (total, line) =>
+        addExactDecimals(
+          total,
+          multiplyExactDecimals(
+            parseExactDecimal(line.quantity),
+            parseExactDecimal(line.unitPrice),
+          ),
+        ),
+      { units: 0n, scale: 0 },
+    ),
+  );
+}
+
+function requiredPurchaseOrderField(value: string, field: string): void {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`${field} is required.`);
+  }
+}
+
+function validatePurchaseOrderLines(lines: PurchaseOrderLine[]): void {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    throw new Error("A purchase order must include at least one line.");
+  }
+  const ids = new Set<string>();
+  for (const line of lines) {
+    requiredPurchaseOrderField(line.id, "Line ID");
+    requiredPurchaseOrderField(line.description, "Line description");
+    if (ids.has(line.id)) throw new Error("Purchase order line IDs must be unique.");
+    ids.add(line.id);
+    if (parseExactDecimal(line.quantity).units <= 0n) {
+      throw new Error("Line quantities must be positive.");
+    }
+    parseExactDecimal(line.unitPrice);
+  }
+}
+
+function purchaseOrdersStorageKey(treasuryId: string): string {
+  requiredPurchaseOrderField(treasuryId, "Treasury");
+  return `${PURCHASE_ORDERS_KEY}:${encodeURIComponent(treasuryId)}`;
+}
+
+function isStoredPurchaseOrder(
+  value: unknown,
+  treasuryId: string,
+): value is PurchaseOrderDraft {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  return (
+    "id" in value &&
+    typeof value.id === "string" &&
+    "treasuryId" in value &&
+    value.treasuryId === treasuryId &&
+    "supplier" in value &&
+    typeof value.supplier === "string" &&
+    "reference" in value &&
+    typeof value.reference === "string" &&
+    "token" in value &&
+    typeof value.token === "string" &&
+    "lines" in value &&
+    Array.isArray(value.lines) &&
+    value.lines.every(
+      (line) =>
+        typeof line === "object" &&
+        line !== null &&
+        "id" in line &&
+        typeof line.id === "string" &&
+        "description" in line &&
+        typeof line.description === "string" &&
+        "quantity" in line &&
+        typeof line.quantity === "string" &&
+        "unitPrice" in line &&
+        typeof line.unitPrice === "string",
+    ) &&
+    "total" in value &&
+    typeof value.total === "string" &&
+    "receivedQuantities" in value &&
+    typeof value.receivedQuantities === "object" &&
+    value.receivedQuantities !== null &&
+    !Array.isArray(value.receivedQuantities) &&
+    "corrections" in value &&
+    Array.isArray(value.corrections) &&
+    "createdAt" in value &&
+    typeof value.createdAt === "string" &&
+    "updatedAt" in value &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function readPurchaseOrders(treasuryId: string): PurchaseOrderDraft[] {
+  const raw = localStorage.getItem(purchaseOrdersStorageKey(treasuryId));
+  if (!raw) return [];
+  const orders: unknown = JSON.parse(raw);
+  if (!Array.isArray(orders) || !orders.every((order) => isStoredPurchaseOrder(order, treasuryId))) {
+    throw new Error("Stored purchase orders are malformed or belong to another treasury.");
+  }
+  return orders;
+}
+
+function writePurchaseOrders(treasuryId: string, orders: PurchaseOrderDraft[]): void {
+  localStorage.setItem(purchaseOrdersStorageKey(treasuryId), JSON.stringify(orders));
+}
+
+function makePurchaseOrderId(): string {
+  return `purchase-order-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function persistUpdatedOrder(
+  treasuryId: string,
+  updated: PurchaseOrderDraft,
+): PurchaseOrderDraft {
+  const orders = readPurchaseOrders(treasuryId);
+  const index = orders.findIndex((order) => order.id === updated.id);
+  if (index < 0) throw new Error("Purchase order was not found for this treasury.");
+  orders[index] = updated;
+  writePurchaseOrders(treasuryId, orders);
+  return updated;
+}
+
+export function getPurchaseOrderDrafts(treasuryId: string): PurchaseOrderDraft[] {
+  return readPurchaseOrders(treasuryId);
+}
+
+export function createPurchaseOrderDraft(
+  treasuryId: string,
+  input: PurchaseOrderDraftInput,
+): PurchaseOrderDraft {
+  requiredPurchaseOrderField(input.supplier, "Supplier");
+  requiredPurchaseOrderField(input.reference, "Reference");
+  requiredPurchaseOrderField(input.token, "Token");
+  validatePurchaseOrderLines(input.lines);
+
+  const now = new Date().toISOString();
+  const draft: PurchaseOrderDraft = {
+    ...input,
+    id: makePurchaseOrderId(),
+    treasuryId,
+    total: calculateOrderTotal(input.lines),
+    receivedQuantities: Object.fromEntries(input.lines.map((line) => [line.id, "0"])),
+    corrections: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  writePurchaseOrders(treasuryId, [...readPurchaseOrders(treasuryId), draft]);
+  return draft;
+}
+
+export function recordPurchaseOrderDelivery(
+  treasuryId: string,
+  orderId: string,
+  lineId: string,
+  quantity: string,
+): PurchaseOrderDraft {
+  const order = readPurchaseOrders(treasuryId).find((candidate) => candidate.id === orderId);
+  if (!order) throw new Error("Purchase order was not found for this treasury.");
+  const line = order.lines.find((candidate) => candidate.id === lineId);
+  if (!line) throw new Error("Purchase order line was not found.");
+  const delivery = parseExactDecimal(quantity);
+  if (delivery.units <= 0n) throw new Error("Delivery quantities must be positive.");
+
+  const received = parseExactDecimal(order.receivedQuantities[lineId] ?? "0");
+  const updatedReceived = addExactDecimals(received, delivery);
+  if (compareExactDecimals(updatedReceived, parseExactDecimal(line.quantity)) > 0) {
+    throw new Error("Delivery exceeds the ordered quantity.");
+  }
+  return persistUpdatedOrder(treasuryId, {
+    ...order,
+    receivedQuantities: {
+      ...order.receivedQuantities,
+      [lineId]: formatExactDecimal(updatedReceived),
+    },
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export function correctPurchaseOrderDelivery(
+  treasuryId: string,
+  orderId: string,
+  lineId: string,
+  receivedQuantity: string,
+  reason: string,
+): PurchaseOrderDraft {
+  requiredPurchaseOrderField(reason, "Correction reason");
+  const order = readPurchaseOrders(treasuryId).find((candidate) => candidate.id === orderId);
+  if (!order) throw new Error("Purchase order was not found for this treasury.");
+  const line = order.lines.find((candidate) => candidate.id === lineId);
+  if (!line) throw new Error("Purchase order line was not found.");
+  const corrected = parseExactDecimal(receivedQuantity);
+  const previous = parseExactDecimal(order.receivedQuantities[lineId] ?? "0");
+  if (compareExactDecimals(corrected, parseExactDecimal(line.quantity)) > 0) {
+    throw new Error("Received quantity cannot exceed the ordered quantity.");
+  }
+  if (compareExactDecimals(corrected, previous) === 0) {
+    throw new Error("Correction must change the received quantity.");
+  }
+
+  return persistUpdatedOrder(treasuryId, {
+    ...order,
+    receivedQuantities: {
+      ...order.receivedQuantities,
+      [lineId]: formatExactDecimal(corrected),
+    },
+    corrections: [
+      ...order.corrections,
+      {
+        lineId,
+        fromQuantity: formatExactDecimal(previous),
+        toQuantity: formatExactDecimal(corrected),
+        reason: reason.trim(),
+        changedAt: new Date().toISOString(),
+      },
+    ],
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function validCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function dateInTimeZone(value: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(value);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((item) => item.type === type)?.value;
+  const year = part("year");
+  const month = part("month");
+  const day = part("day");
+  if (!year || !month || !day) throw new Error("Could not determine the date in this time zone.");
+  return `${year}-${month}-${day}`;
+}
+
+export function isSupplierQuoteExpired(
+  quote: SupplierQuote,
+  now: Date,
+  timeZone: string,
+): boolean {
+  if (!validCalendarDate(quote.validThrough)) {
+    throw new Error("Quote validity must be a valid last-valid calendar date.");
+  }
+  if (Number.isNaN(now.getTime())) throw new Error("Current date is invalid.");
+  return dateInTimeZone(now, timeZone) > quote.validThrough;
+}
+
+export function getSelectableSupplierQuotes(
+  treasuryId: string,
+  quotes: SupplierQuote[],
+  now: Date,
+  timeZone: string,
+): SupplierQuote[] {
+  return quotes.filter(
+    (quote) =>
+      quote.treasuryId === treasuryId && !isSupplierQuoteExpired(quote, now, timeZone),
+  );
+}
+
+export function compareSupplierQuotes(
+  treasuryId: string,
+  quotes: SupplierQuote[],
+  requestedLines: Pick<PurchaseOrderLine, "id" | "quantity">[],
+  token: string,
+): QuoteComparison[] {
+  const requested = new Map(requestedLines.map((line) => [line.id, parseExactDecimal(line.quantity)]));
+  const comparisons = quotes
+    .filter((quote) => quote.treasuryId === treasuryId)
+    .map((quote) => {
+    const quoted = new Map(quote.lines.map((line) => [line.id, line]));
+    const missingLineIds = [...requested.keys()].filter((id) => !quoted.has(id));
+    const extraLineIds = [...quoted.keys()].filter((id) => !requested.has(id));
+    const quantityMismatchLineIds = [...requested.entries()]
+      .filter(([id, quantity]) => {
+        const quoteLine = quoted.get(id);
+        return quoteLine && compareExactDecimals(quantity, parseExactDecimal(quoteLine.quantity)) !== 0;
+      })
+      .map(([id]) => id);
+    const comparable =
+      quote.token === token &&
+      missingLineIds.length === 0 &&
+      extraLineIds.length === 0 &&
+      quantityMismatchLineIds.length === 0;
+    return {
+      quote,
+      comparable,
+      total: comparable ? calculateOrderTotal(quote.lines) : null,
+      missingLineIds,
+      extraLineIds,
+      quantityMismatchLineIds,
+      rank: null as number | null,
+    };
+    });
+
+  comparisons
+    .filter((comparison) => comparison.comparable)
+    .sort((a, b) => {
+      if (a.total === null || b.total === null) {
+        throw new Error("Cannot rank an incomparable supplier quotation.");
+      }
+      const totalOrder = compareExactDecimals(
+        parseExactDecimal(a.total),
+        parseExactDecimal(b.total),
+      );
+      return totalOrder || a.quote.supplier.localeCompare(b.quote.supplier);
+    })
+    .forEach((comparison, index) => {
+      comparison.rank = index + 1;
+    });
+  return comparisons;
+}
+
+export const SYNTHETIC_PURCHASE_ORDER_EXAMPLE: {
+  treasuryId: string;
+  order: PurchaseOrderDraftInput;
+  quotes: SupplierQuote[];
+  timeZone: string;
+} = {
+  treasuryId: "treasury-demo",
+  order: {
+    supplier: "Example Office Supply",
+    reference: "PO-DEMO-001",
+    token: "USDC",
+    lines: [
+      { id: "paper", description: "Recycled paper", quantity: "2.5", unitPrice: "4.20" },
+      { id: "pens", description: "Blue pens", quantity: "3", unitPrice: "1.10" },
+    ],
+  },
+  quotes: [
+    {
+      id: "quote-demo-complete",
+      treasuryId: "treasury-demo",
+      supplier: "Example Office Supply",
+      reference: "Q-DEMO-01",
+      token: "USDC",
+      validThrough: "2026-12-20",
+      lines: [
+        { id: "paper", description: "Recycled paper", quantity: "2.5", unitPrice: "4.20" },
+        { id: "pens", description: "Blue pens", quantity: "3", unitPrice: "1.10" },
+      ],
+    },
+    {
+      id: "quote-demo-missing-line",
+      treasuryId: "treasury-demo",
+      supplier: "Incomplete Supplier",
+      reference: "Q-DEMO-02",
+      token: "USDC",
+      validThrough: "2026-12-20",
+      lines: [
+        { id: "paper", description: "Recycled paper", quantity: "2.5", unitPrice: "4.00" },
+      ],
+    },
+  ],
+  timeZone: "America/New_York",
+};
