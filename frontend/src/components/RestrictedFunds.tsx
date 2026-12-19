@@ -3,6 +3,7 @@ import { downloadCsv } from "../lib/analytics";
 import {
   allocateDeposit,
   assignProposalSpending,
+  calculateUnrestrictedReserves,
   displayUnits,
   parseFunds,
   previewTransfer,
@@ -66,6 +67,7 @@ export function RestrictedFunds() {
   const [revision, setRevision] = useState(0);
   const [selected, setSelected] = useState(sample[0].id);
   const [operationSequence, setOperationSequence] = useState(1);
+  const [observedAmount, setObservedAmount] = useState("2000");
   const fund = funds.find((item) => item.id === selected)!;
   const targets = funds.filter(
     (item) =>
@@ -74,6 +76,14 @@ export function RestrictedFunds() {
       item.token === fund.token,
   );
   const asOf = new Date().toISOString().slice(0, 10);
+  const validObservedAmount = /^\d+(\.\d{1,7})?$/.test(observedAmount);
+  const reserves = validObservedAmount
+    ? calculateUnrestrictedReserves(
+        funds,
+        [{ treasury: "Demo", token: "USDC", amount: observedAmount }],
+        asOf,
+      )
+    : [];
 
   const updateFunds = (next: Fund[]) => {
     setFunds(next);
@@ -197,6 +207,50 @@ export function RestrictedFunds() {
         ) : (
           <p>No other fund uses this treasury and token.</p>
         )}
+      </div>
+      <div className="space-y-3 rounded-lg border border-zinc-800 p-4">
+        <h4 className="font-semibold">Unrestricted reserves</h4>
+        <p className="text-zinc-400">
+          Synthetic observed balances are reduced by unspent fund allocations.
+        </p>
+        <label>
+          Observed balance (Demo / USDC)
+          <input
+            aria-label="Synthetic observed balance (Demo / USDC)"
+            className={field}
+            inputMode="decimal"
+            value={observedAmount}
+            onChange={(event) => setObservedAmount(event.target.value)}
+          />
+        </label>
+        {!validObservedAmount && (
+          <p role="alert">Enter a non-negative amount with up to seven decimals.</p>
+        )}
+        <dl aria-live="polite" className="grid gap-3 sm:grid-cols-2">
+          {reserves.map((reserve) => {
+            const label =
+              reserve.status === "missing-balance"
+                ? "Missing observed balance"
+                : reserve.status === "negative"
+                  ? "Negative unrestricted reserves"
+                  : "Unrestricted reserves";
+            return (
+              <div key={`${reserve.treasury}-${reserve.token}`}>
+                <dt className="text-zinc-400">
+                  {reserve.treasury} · {reserve.token} · {label}
+                </dt>
+                <dd className={numeric + " break-all"}>
+                  {reserve.unrestricted === null
+                    ? "—"
+                    : `${displayUnits(reserve.unrestricted)} ${reserve.token}`}
+                </dd>
+                <dd className="text-xs text-zinc-500">
+                  Restricted: {displayUnits(reserve.restricted)} {reserve.token}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
       </div>
       {operationError && <p role="alert">{operationError}</p>}
       <div className="space-y-3 rounded-lg border border-zinc-800 p-4">

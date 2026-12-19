@@ -53,13 +53,14 @@ function day(value: string) {
   }
 }
 
-function units(value: string) {
+function units(value: string, allowZero = false) {
   if (typeof value !== "string" || !/^\d+(\.\d{1,7})?$/.test(value)) {
     throw new Error("Enter a token amount with up to seven decimal places.");
   }
   const [whole, fraction = ""] = value.split(".");
   const amount = BigInt(whole + fraction.padEnd(7, "0"));
-  if (amount <= 0n) throw new Error("Amount must be positive.");
+  if (amount === 0n && !allowZero)
+    throw new Error("Amount must be positive.");
   return amount;
 }
 
@@ -256,6 +257,65 @@ export function assignProposalSpending(
       },
     ],
   };
+}
+
+export type ObservedBalance = {
+  treasury: string;
+  token: string;
+  amount: string;
+};
+
+export type UnrestrictedReserve = {
+  treasury: string;
+  token: string;
+  observed: bigint | null;
+  restricted: bigint;
+  unrestricted: bigint | null;
+  status: "available" | "negative" | "missing-balance";
+};
+
+export function calculateUnrestrictedReserves(
+  funds: Fund[],
+  balances: ObservedBalance[],
+  asOf: string,
+): UnrestrictedReserve[] {
+  day(asOf);
+  const scopes = new Map<string, { treasury: string; token: string }>();
+  const observed = new Map<string, bigint>();
+  for (const balance of balances) {
+    required(balance.treasury);
+    required(balance.token);
+    const key = JSON.stringify([balance.treasury, balance.token]);
+    if (observed.has(key))
+      throw new Error("Provide only one observed balance per treasury and token.");
+    observed.set(key, units(balance.amount, true));
+    scopes.set(key, { treasury: balance.treasury, token: balance.token });
+  }
+  const restricted = new Map<string, bigint>();
+  for (const fund of funds) {
+    const key = JSON.stringify([fund.treasury, fund.token]);
+    scopes.set(key, { treasury: fund.treasury, token: fund.token });
+    const outstanding = statement(fund, "0001-01-01", asOf).closing;
+    restricted.set(key, (restricted.get(key) ?? 0n) + outstanding);
+  }
+  return [...scopes.entries()].map(([key, scope]) => {
+    const observedAmount = observed.get(key) ?? null;
+    const restrictedAmount = restricted.get(key) ?? 0n;
+    const unrestricted =
+      observedAmount === null ? null : observedAmount - restrictedAmount;
+    return {
+      ...scope,
+      observed: observedAmount,
+      restricted: restrictedAmount,
+      unrestricted,
+      status:
+        unrestricted === null
+          ? "missing-balance"
+          : unrestricted < 0n
+            ? "negative"
+            : "available",
+    };
+  });
 }
 
 export function statement(fund: Fund, start: string, end: string) {

@@ -22,6 +22,16 @@ test("assigns executed spending and displays the out-of-period warning", () => {
   expect(screen.getByText("Outside fund period")).toBeTruthy();
 });
 
+test("surfaces a negative unrestricted reserve from synthetic balances", () => {
+  render(<RestrictedFunds />);
+  fireEvent.change(
+    screen.getByLabelText("Synthetic observed balance (Demo / USDC)"),
+    { target: { value: "500" } },
+  );
+  expect(screen.getByText(/Negative unrestricted reserves/)).toBeTruthy();
+  expect(screen.getByText("-500 USDC")).toBeTruthy();
+});
+
 test("reviews documentation, exports a single fund and previews both sides", () => {
   render(<RestrictedFunds />);
   expect(screen.getByText(/Missing evidence/).textContent).toContain(

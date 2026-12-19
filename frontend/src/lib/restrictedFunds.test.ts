@@ -2,6 +2,7 @@ import { expect, test } from "vitest";
 import {
   allocateDeposit,
   assignProposalSpending,
+  calculateUnrestrictedReserves,
   displayUnits,
   parseFunds,
   previewTransfer,
@@ -126,6 +127,49 @@ test("assigns executed proposal payments and flags dates outside a fund period",
   expect(() =>
     assignProposalSpending({ ...fund, treasury: "other" }, payment),
   ).toThrow(/treasury and token/);
+});
+
+test("subtracts net restricted allocations and reports negative or missing reserves", () => {
+  const restrictedFund: Fund = {
+    ...fund,
+    activity: [
+      { id: "reserve-alloc", kind: "allocation", date: jan, amount: "200", source },
+      {
+        id: "reserve-payment",
+        kind: "payment",
+        date: feb,
+        amount: "50",
+        source,
+        evidence: {},
+      },
+    ],
+  };
+  expect(
+    calculateUnrestrictedReserves(
+      [restrictedFund],
+      [{ treasury: fund.treasury, token: fund.token, amount: "1000" }],
+      feb,
+    )[0],
+  ).toMatchObject({
+    observed: 10000000000n,
+    restricted: 1500000000n,
+    unrestricted: 8500000000n,
+    status: "available",
+  });
+  expect(
+    calculateUnrestrictedReserves(
+      [restrictedFund],
+      [{ treasury: fund.treasury, token: fund.token, amount: "100" }],
+      feb,
+    )[0],
+  ).toMatchObject({ unrestricted: -500000000n, status: "negative" });
+  expect(
+    calculateUnrestrictedReserves([restrictedFund], [], feb)[0],
+  ).toMatchObject({
+    observed: null,
+    unrestricted: null,
+    status: "missing-balance",
+  });
 });
 
 test("paired preview preserves exact balances and original records", () => {
