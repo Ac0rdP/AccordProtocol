@@ -195,3 +195,28 @@ test("completion is recomputed when the journal changes", () => {
   assert.deepEqual(item(checklist, "categories-mapped").detail, ["legal"]);
   assert.equal(checklist.complete, false);
 });
+
+test("a general ledger sorts by date then posting id and keeps running balances", () => {
+  const journal = createJournal();
+  const post = (id, date, amount) =>
+    addPosting(journal, {
+      id,
+      treasury: "GSYNTHTREASURY1",
+      asset: "USDC",
+      date,
+      lines: [
+        { account: "treasury:main", category: "treasury", amount },
+        { account: "income:grants", category: "grants", amount: formatAmount(-parseAmount(amount)) },
+      ],
+    });
+  post("p-b", "2026-10-02", "10");
+  post("p-c", "2026-10-01", "5");
+  post("p-a", "2026-10-02", "-4");
+
+  const ledger = generalLedger(journal, "treasury:main");
+  assert.deepEqual(ledger.map((entry) => entry.postingId), ["p-c", "p-a", "p-b"]);
+  assert.deepEqual(ledger.map((entry) => entry.balance), ["5.0000000", "1.0000000", "11.0000000"]);
+  assert.equal(verifyRunningBalances(ledger), true);
+  assert.equal(verifyRunningBalances([ledger[2], ledger[1]]), false);
+  assert.deepEqual(generalLedger(journal, "expenses:none"), []);
+});
