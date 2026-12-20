@@ -6,7 +6,9 @@ import {
   getPurchaseOrderDrafts,
   getSelectableSupplierQuotes,
   isSupplierQuoteExpired,
+  matchInvoiceRegisterRows,
   recordPurchaseOrderDelivery,
+  SYNTHETIC_INVOICE_RECONCILIATION_EXAMPLE,
   SYNTHETIC_PURCHASE_ORDER_EXAMPLE,
   type SupplierQuote,
 } from "../proposalTemplates";
@@ -126,5 +128,46 @@ describe("supplier quotations", () => {
     expect(isSupplierQuoteExpired(quote, justBeforeMidnight, timeZone)).toBe(false);
     expect(isSupplierQuoteExpired(quote, atMidnight, timeZone)).toBe(true);
     expect(getSelectableSupplierQuotes("treasury-demo", [quote], atMidnight, timeZone)).toEqual([]);
+  });
+});
+
+describe("invoice reconciliation", () => {
+  it("joins by explicit order/line refs, separates price and quantity differences, and leaves ambiguity unresolved", () => {
+    const example = SYNTHETIC_INVOICE_RECONCILIATION_EXAMPLE;
+    let order = createPurchaseOrderDraft(example.treasuryId, example.order);
+    for (const delivery of example.deliveries) {
+      order = recordPurchaseOrderDelivery(
+        example.treasuryId,
+        order.id,
+        delivery.lineId,
+        delivery.quantity,
+      );
+    }
+
+    const rows = example.invoiceRows.map((row) => ({ ...row, orderId: order.id }));
+    rows[1] = { ...rows[1], unitPrice: "1.00" };
+    const results = matchInvoiceRegisterRows(example.treasuryId, [order], rows);
+
+    expect(results[1]).toMatchObject({
+      status: "matched",
+      invoiceId: "INV-001",
+      orderId: order.id,
+      lineId: "pens",
+      quantityDifference: "1",
+      priceDifference: "-0.1",
+      invoicedAmount: "3",
+    });
+    expect(results[0].status).toBe("unresolved");
+    expect(results[0].reasons).toContain(
+      "Ambiguous order/line reference: multiple invoice rows match the same order line.",
+    );
+    expect(results[0].priceDifference).toBeNull();
+
+    expect(
+      matchInvoiceRegisterRows("another-treasury", [order], [{ ...rows[1] }])[0],
+    ).toMatchObject({
+      status: "unresolved",
+      reasons: ["Order reference not found for this treasury."],
+    });
   });
 });
