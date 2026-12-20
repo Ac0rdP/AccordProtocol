@@ -25,11 +25,15 @@ import {
 import { getSavedViews, removeSavedView, saveView, type SavedView } from "../lib/savedViews";
 import {
   allocateExecutedProposal,
+  carryForwardDepartmentAllowance,
+  computeDepartmentBudgetUtilization,
   compareDepartmentBudgetRevisions,
   findUncategorizedDepartmentSpending,
+  reallocateDepartmentBudget,
   saveDepartmentBudgetRevision,
   type DepartmentAllocation,
   type DepartmentBudgetRevision,
+  type DepartmentRollover,
 } from "../lib/forecast";
 import type {
   AnalyticsAmount,
@@ -131,6 +135,11 @@ const SYNTHETIC_REVISIONS: DepartmentBudgetRevision[] = [
   },
 ];
 
+const SYNTHETIC_BUDGET_UTILIZATION = computeDepartmentBudgetUtilization([
+  { treasury: "synthetic-treasury", token: "XLM", department: "Engineering", budget: "1200", actual: "450", committed: "200" },
+  { treasury: "synthetic-treasury", token: "XLM", department: "People", budget: "300", actual: "0", committed: "75" },
+]);
+
 function DepartmentBudgetTools() {
   const [allocations, setAllocations] = useState<DepartmentAllocation[]>([]);
   const [centerA, setCenterA] = useState("Engineering");
@@ -138,6 +147,8 @@ function DepartmentBudgetTools() {
   const [amountA, setAmountA] = useState("600000000");
   const [amountB, setAmountB] = useState("400000000");
   const [allocationError, setAllocationError] = useState<string | null>(null);
+  const [reallocation, setReallocation] = useState<DepartmentBudgetRevision | null>(null);
+  const [rolloverState, setRolloverState] = useState<{ revision: DepartmentBudgetRevision; records: DepartmentRollover[]; message: string } | null>(null);
   const [revisions] = useState(() =>
     SYNTHETIC_REVISIONS.reduce(
       (current, revision) => saveDepartmentBudgetRevision(current, revision),
@@ -169,10 +180,50 @@ function DepartmentBudgetTools() {
     }
   };
 
+  const previewReallocation = () => {
+    try {
+      setReallocation(reallocateDepartmentBudget(revisions[1], "Engineering", "People", "100", { Engineering: "0" }, { Engineering: "0" }));
+      setAllocationError(null);
+    } catch (error) {
+      setAllocationError(error instanceof Error ? error.message : "Could not preview reallocation");
+    }
+  };
+
+  const applyRollover = () => {
+    const previous = rolloverState ?? { revision: revisions[1], records: [], message: "" };
+    const result = carryForwardDepartmentAllowance(revisions[0], previous.revision, "Engineering", "450", "200", previous.records);
+    setRolloverState({
+      revision: result.revision,
+      records: result.rollover ? [...previous.records, result.rollover] : previous.records,
+      message: result.rollover ? `Carried ${result.rollover.amount} XLM into ${result.revision.effectiveAt}.` : "This period's rollover was already applied.",
+    });
+  };
+
   return (
     <section className="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-6 mb-6" aria-labelledby="department-budgets-title">
       <h3 id="department-budgets-title" className="font-semibold text-sm sm:text-base">Department budgets</h3>
       <p className="mt-1 text-xs text-zinc-400">Synthetic fixture only. Planning records never change live treasury limits.</p>
+
+      <div className="mt-4 grid gap-3 sm:grid-cols-2" aria-label="Synthetic budget utilization">
+        {SYNTHETIC_BUDGET_UTILIZATION.map((item) => (
+          <div key={item.department} className="rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs">
+            <h4 className="font-medium text-zinc-200">{item.department} · {item.token}</h4>
+            <p className="mt-1 text-zinc-400">Allowance {item.budget} · Actual {item.actual} · Actual utilization: {Number.isFinite(item.actualPercent) ? `${item.actualPercent.toFixed(1)}%` : "Over budget (100%+)"}</p>
+            <p className="text-zinc-400">Committed {item.committed} · Committed utilization: {Number.isFinite(item.committedPercent) ? `${item.committedPercent.toFixed(1)}%` : "Over budget (100%+)"} · Remaining {item.remaining}</p>
+            <div className="mt-2 flex gap-1" aria-hidden="true">
+              <div className="h-2 rounded bg-sky-500" style={{ width: `${Math.min(item.actualPercent, 100)}%` }} />
+              <div className="h-2 rounded bg-amber-500" style={{ width: `${Math.min(item.committedPercent, 100)}%` }} />
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
+        <button type="button" onClick={previewReallocation} className="rounded bg-zinc-700 px-3 py-2 text-white">Preview reallocation: Engineering to People (100 XLM)</button>
+        {reallocation && <span role="status">Preview preserves total: Engineering {reallocation.entries.find((entry) => entry.department === "Engineering")?.amount}, People {reallocation.entries.find((entry) => entry.department === "People")?.amount} XLM.</span>}
+        <button type="button" onClick={applyRollover} className="rounded bg-zinc-700 px-3 py-2 text-white">Carry forward closed period #1170 (cap 200 XLM)</button>
+        {rolloverState && <span role="status">{rolloverState.message}</span>}
+      </div>
 
       <form onSubmit={allocate} className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
         <label className="text-xs text-zinc-300">
