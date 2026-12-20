@@ -34,6 +34,14 @@ function sub(a, b) {
   };
 }
 
+function add(a, b) {
+  const scale = Math.max(a.scale, b.scale);
+  return {
+    units: a.units * 10n ** BigInt(scale - a.scale) + b.units * 10n ** BigInt(scale - b.scale),
+    scale,
+  };
+}
+
 function mul(a, b) {
   return { units: a.units * b.units, scale: a.scale + b.scale };
 }
@@ -150,6 +158,50 @@ export function validateInvoiceRegisterCsv(csvText) {
   return rows;
 }
 
+export function buildSupplierPaymentDrafts(treasuryId, orders, rows) {
+  const matches = matchInvoiceRegisterRows(treasuryId, orders, rows);
+  const grouped = new Map();
+
+  matches.forEach((match, index) => {
+    const row = rows[index];
+    const key = `${match.supplier}\u0000${match.token}`;
+    const existing = grouped.get(key) ?? {
+      treasuryId,
+      supplier: match.supplier,
+      token: match.token,
+      lines: [],
+      total: "0",
+      excluded: [],
+      requiresReviewBeforeProposal: true,
+    };
+
+    const isDisputed =
+      match.status !== "matched" ||
+      match.quantityDifference !== "0" ||
+      match.priceDifference !== "0";
+
+    if (isDisputed) {
+      const reasons = match.reasons.length > 0
+        ? match.reasons
+        : [
+            ...(match.quantityDifference !== "0" ? [`Quantity difference requires review (${match.quantityDifference}).`] : []),
+            ...(match.priceDifference !== "0" ? [`Price difference requires review (${match.priceDifference}).`] : []),
+          ];
+      existing.excluded.push({ invoiceId: match.invoiceId, orderId: match.orderId, lineId: match.lineId, reasons });
+    } else {
+      const quantity = formatExactDecimal(parseExactDecimal(row.quantity, "quantity"));
+      const unitPrice = formatExactDecimal(parseExactDecimal(row.unitPrice, "unitPrice"));
+      const amount = formatExactDecimal(mul(parseExactDecimal(quantity, "quantity"), parseExactDecimal(unitPrice, "unitPrice")));
+      existing.lines.push({ invoiceId: match.invoiceId, orderId: match.orderId, lineId: match.lineId, quantity, unitPrice, amount });
+      existing.total = formatExactDecimal(add(parseExactDecimal(existing.total, "total"), parseExactDecimal(amount, "amount")));
+    }
+
+    grouped.set(key, existing);
+  });
+
+  return [...grouped.values()].filter((draft) => draft.lines.length > 0 || draft.excluded.length > 0);
+}
+
 export const SYNTHETIC_FIXTURE = {
   treasuryId: "treasury-demo",
   orders: [
@@ -173,21 +225,47 @@ export const SYNTHETIC_FIXTURE = {
   ],
 };
 
+export const SYNTHETIC_PAYMENT_DRAFT_FIXTURE = {
+  treasuryId: "treasury-demo",
+  orders: [
+    {
+      id: "PO-001",
+      treasuryId: "treasury-demo",
+      supplier: "Example Office Supply",
+      reference: "PO-DEMO-001",
+      token: "USDC",
+      lines: [
+        { id: "paper", description: "Recycled paper", quantity: "2.5", unitPrice: "4.20" },
+        { id: "pens", description: "Blue pens", quantity: "3", unitPrice: "1.10" },
+      ],
+      receivedQuantities: { paper: "2.5", pens: "2" },
+    },
+  ],
+  invoiceRows: [
+    { invoiceId: "INV-100", supplier: "Example Office Supply", token: "USDC", orderId: "PO-001", lineId: "paper", quantity: "2.5", unitPrice: "4.20" },
+    { invoiceId: "INV-100", supplier: "Example Office Supply", token: "USDC", orderId: "PO-001", lineId: "pens", quantity: "3", unitPrice: "1.50" },
+  ],
+};
+
 function loadJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }
 
 function main(argv = process.argv.slice(2)) {
   const example = argv.includes("--example");
+  const draftExample = argv.includes("--draft-example");
   const inputIdx = argv.indexOf("--input");
   const csvIdx = argv.indexOf("--csv");
-  if (!example && inputIdx === -1 && csvIdx === -1) {
-    console.error("Usage: node scripts/validate-invoice-register.mjs --example | --input <file.json> | --csv <register.csv> --orders <orders.json>");
+  const draftMode = argv.includes("--draft");
+  if (!example && !draftExample && inputIdx === -1 && csvIdx === -1) {
+    console.error("Usage: node scripts/validate-invoice-register.mjs --example | --draft-example | --input <file.json> [--draft] | --csv <register.csv> --orders <orders.json> --treasury <id> [--draft]");
     process.exit(2);
   }
   let input;
   if (example) {
     input = SYNTHETIC_FIXTURE;
+  } else if (draftExample) {
+    input = SYNTHETIC_PAYMENT_DRAFT_FIXTURE;
   } else if (csvIdx !== -1) {
     const ordersIdx = argv.indexOf("--orders");
     const treasuryIdx = argv.indexOf("--treasury");
@@ -197,7 +275,9 @@ function main(argv = process.argv.slice(2)) {
   } else {
     input = loadJson(path.resolve(argv[inputIdx + 1]));
   }
-  const result = matchInvoiceRegisterRows(input.treasuryId, input.orders, input.invoiceRows);
+  const result = (draftMode || draftExample)
+    ? buildSupplierPaymentDrafts(input.treasuryId, input.orders, input.invoiceRows)
+    : matchInvoiceRegisterRows(input.treasuryId, input.orders, input.invoiceRows);
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
 

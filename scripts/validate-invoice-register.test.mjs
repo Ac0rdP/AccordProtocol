@@ -54,3 +54,55 @@ test("keeps supplier/treasury separate and preserves exact amounts", () => {
   assert.equal(exact[0].priceDifference, "-0.2");
   assert.equal(exact[0].invoicedAmount, "0.1");
 });
+
+import { buildSupplierPaymentDrafts, SYNTHETIC_PAYMENT_DRAFT_FIXTURE } from "./validate-invoice-register.mjs";
+
+test("builds supplier payment draft from matched lines only and excludes disputed lines for review", () => {
+  const drafts = buildSupplierPaymentDrafts(
+    SYNTHETIC_PAYMENT_DRAFT_FIXTURE.treasuryId,
+    SYNTHETIC_PAYMENT_DRAFT_FIXTURE.orders,
+    SYNTHETIC_PAYMENT_DRAFT_FIXTURE.invoiceRows,
+  );
+  assert.deepEqual(drafts, [
+    {
+      treasuryId: "treasury-demo",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      lines: [
+        {
+          invoiceId: "INV-100",
+          orderId: "PO-001",
+          lineId: "paper",
+          quantity: "2.5",
+          unitPrice: "4.2",
+          amount: "10.5",
+        },
+      ],
+      total: "10.5",
+      excluded: [
+        {
+          invoiceId: "INV-100",
+          orderId: "PO-001",
+          lineId: "pens",
+          reasons: [
+            "Quantity difference requires review (1).",
+            "Price difference requires review (0.4).",
+          ],
+        },
+      ],
+      requiresReviewBeforeProposal: true,
+    },
+  ]);
+});
+
+test("keeps supplier drafts treasury-scoped (edge case)", () => {
+  const drafts = buildSupplierPaymentDrafts(
+    "other-treasury",
+    SYNTHETIC_PAYMENT_DRAFT_FIXTURE.orders,
+    SYNTHETIC_PAYMENT_DRAFT_FIXTURE.invoiceRows,
+  );
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].lines.length, 0);
+  assert.equal(drafts[0].excluded[0].reasons[0], "Order reference not found for this treasury.");
+  assert.equal(drafts[0].requiresReviewBeforeProposal, true);
+});
