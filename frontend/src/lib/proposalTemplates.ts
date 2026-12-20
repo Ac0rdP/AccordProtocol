@@ -137,11 +137,13 @@ function parseExactDecimal(value: string): ExactDecimal {
 }
 
 function formatExactDecimal(value: ExactDecimal): string {
-  const digits = value.units.toString().padStart(value.scale + 1, "0");
-  if (value.scale === 0) return digits;
+  const sign = value.units < 0n ? "-" : "";
+  const absUnits = value.units < 0n ? -value.units : value.units;
+  const digits = absUnits.toString().padStart(value.scale + 1, "0");
+  if (value.scale === 0) return `${sign}${digits}`;
   const whole = digits.slice(0, -value.scale);
   const fraction = digits.slice(-value.scale).replace(/0+$/, "");
-  return fraction ? `${whole}.${fraction}` : whole;
+  return `${sign}${fraction ? `${whole}.${fraction}` : whole}`;
 }
 
 function addExactDecimals(a: ExactDecimal, b: ExactDecimal): ExactDecimal {
@@ -615,46 +617,6 @@ export function matchInvoiceRegisterRows(
   });
 }
 
-export const SYNTHETIC_INVOICE_RECONCILIATION_EXAMPLE = {
-  treasuryId: "treasury-demo",
-  order: {
-    ...SYNTHETIC_PURCHASE_ORDER_EXAMPLE.order,
-  },
-  deliveries: [
-    { lineId: "paper", quantity: "2.5" },
-    { lineId: "pens", quantity: "2" },
-  ],
-  invoiceRows: [
-    {
-      invoiceId: "INV-001",
-      supplier: "Example Office Supply",
-      token: "USDC",
-      orderId: "", // filled by the script with the created order id
-      lineId: "paper",
-      quantity: "2.5",
-      unitPrice: "4.20",
-    },
-    {
-      invoiceId: "INV-001",
-      supplier: "Example Office Supply",
-      token: "USDC",
-      orderId: "",
-      lineId: "pens",
-      quantity: "3",
-      unitPrice: "1.50",
-    },
-    {
-      invoiceId: "INV-002",
-      supplier: "Example Office Supply",
-      token: "USDC",
-      orderId: "",
-      lineId: "paper",
-      quantity: "1",
-      unitPrice: "4.20",
-    },
-  ] as InvoiceRegisterRow[],
-};
-
 export const SYNTHETIC_PURCHASE_ORDER_EXAMPLE: {
   treasuryId: string;
   order: PurchaseOrderDraftInput;
@@ -697,4 +659,44 @@ export const SYNTHETIC_PURCHASE_ORDER_EXAMPLE: {
     },
   ],
   timeZone: "America/New_York",
+};
+
+export const SYNTHETIC_INVOICE_RECONCILIATION_EXAMPLE = {
+  treasuryId: "treasury-demo",
+  order: {
+    ...SYNTHETIC_PURCHASE_ORDER_EXAMPLE.order,
+  },
+  deliveries: [
+    { lineId: "paper", quantity: "2.5" },
+    { lineId: "pens", quantity: "2" },
+  ],
+  invoiceRows: [
+    {
+      invoiceId: "INV-001",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "",
+      lineId: "paper",
+      quantity: "2.5",
+      unitPrice: "4.20",
+    },
+    {
+      invoiceId: "INV-001",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "",
+      lineId: "pens",
+      quantity: "3",
+      unitPrice: "1.50",
+    },
+    {
+      invoiceId: "INV-002",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "",
+      lineId: "paper",
+      quantity: "1",
+      unitPrice: "4.20",
+    },
+  ] as InvoiceRegisterRow[],
 };

@@ -38,8 +38,6 @@ function mul(a, b) {
   return { units: a.units * b.units, scale: a.scale + b.scale };
 }
 
-// Join orders/deliveries/invoices by explicit orderId + lineId references.
-// Reports price and quantity differences separately; ambiguous rows are unresolved.
 export function matchInvoiceRegisterRows(treasuryId, orders, rows) {
   const scopedOrders = orders.filter((order) => order.treasuryId === treasuryId);
   const refCounts = new Map();
@@ -95,7 +93,7 @@ export function matchInvoiceRegisterRows(treasuryId, orders, rows) {
       ...base,
       status: "matched",
       reasons: [],
-      quantityDifference: formatExactDecimal(sub(quantity, received)), // invoiced - received
+      quantityDifference: formatExactDecimal(sub(quantity, received)),
       priceDifference: formatExactDecimal(sub(unitPrice, parseExactDecimal(line.unitPrice, "order unit price"))),
       invoicedAmount: formatExactDecimal(mul(quantity, unitPrice)),
     };
@@ -133,7 +131,6 @@ function parseCsv(text) {
     const values = parseLine(line);
     const row = {};
     for (let i = 0; i < header.length; i++) row[header[i]] = values[i] ?? "";
-    // basic row-shape validation
     for (const col of required) {
       if (typeof row[col] !== "string") fail(`Row ${idx + 2}: missing ${col}.`);
     }
@@ -142,7 +139,6 @@ function parseCsv(text) {
 }
 
 export function validateInvoiceRegisterCsv(csvText) {
-  // validates shape/required columns/decimal fields; returns parsed rows
   const rows = parseCsv(csvText);
   rows.forEach((row, idx) => {
     for (const field of ["invoiceId", "supplier", "token", "orderId", "lineId"]) {
@@ -154,7 +150,6 @@ export function validateInvoiceRegisterCsv(csvText) {
   return rows;
 }
 
-// Synthetic fixture (no live treasury access). Covers expected result + edge case.
 export const SYNTHETIC_FIXTURE = {
   treasuryId: "treasury-demo",
   orders: [
@@ -168,14 +163,11 @@ export const SYNTHETIC_FIXTURE = {
         { id: "paper", description: "Recycled paper", quantity: "2.5", unitPrice: "4.20" },
         { id: "pens", description: "Blue pens", quantity: "3", unitPrice: "1.10" },
       ],
-      // partial delivery recorded: pens received 2 of 3
       receivedQuantities: { paper: "2.5", pens: "2" },
     },
   ],
   invoiceRows: [
-    // Expected: matched, quantity diff +1 (invoiced 3, received 2), price diff +0.40
     { invoiceId: "INV-001", supplier: "Example Office Supply", token: "USDC", orderId: "PO-001", lineId: "pens", quantity: "3", unitPrice: "1.50" },
-    // Edge case: ambiguous duplicate order/line reference -> unresolved, no guessing
     { invoiceId: "INV-002", supplier: "Example Office Supply", token: "USDC", orderId: "PO-001", lineId: "paper", quantity: "2.5", unitPrice: "4.20" },
     { invoiceId: "INV-003", supplier: "Example Office Supply", token: "USDC", orderId: "PO-001", lineId: "paper", quantity: "2.5", unitPrice: "4.20" },
   ],

@@ -46,7 +46,6 @@ test("keeps supplier/treasury separate and preserves exact amounts", () => {
   assert.equal(result[0].status, "unresolved");
   assert.ok(result[0].reasons.includes("Order reference not found for this treasury."));
 
-  // exactness: 0.1 + 0.2 style decimal inputs must not drift
   const exact = matchInvoiceRegisterRows("t", [
     { id: "O", treasuryId: "t", supplier: "S", token: "USDC", lines: [{ id: "l", description: "x", quantity: "1", unitPrice: "0.30" }], receivedQuantities: { l: "1" } },
   ], [
