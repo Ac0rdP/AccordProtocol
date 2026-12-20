@@ -481,6 +481,180 @@ export function compareSupplierQuotes(
   return comparisons;
 }
 
+export type InvoiceRegisterRow = {
+  invoiceId: string;
+  supplier: string;
+  token: string;
+  orderId: string;
+  lineId: string;
+  quantity: string;
+  unitPrice: string;
+};
+
+export type InvoiceMatchResult = {
+  status: "matched" | "unresolved";
+  invoiceId: string;
+  orderId: string;
+  lineId: string;
+  supplier: string;
+  token: string;
+  reasons: string[];
+  quantityDifference: string | null;
+  priceDifference: string | null;
+  invoicedAmount: string | null;
+};
+
+function subtractExactDecimals(a: ExactDecimal, b: ExactDecimal): ExactDecimal {
+  const scale = Math.max(a.scale, b.scale);
+  return {
+    units:
+      a.units * 10n ** BigInt(scale - a.scale) -
+      b.units * 10n ** BigInt(scale - b.scale),
+    scale,
+  };
+}
+
+export function matchInvoiceRegisterRows(
+  treasuryId: string,
+  orders: PurchaseOrderDraft[],
+  rows: InvoiceRegisterRow[],
+): InvoiceMatchResult[] {
+  const scopedOrders = orders.filter((order) => order.treasuryId === treasuryId);
+  const refCounts = new Map<string, number>();
+  for (const row of rows) {
+    const key = `${row.orderId}\u0000${row.lineId}`;
+    refCounts.set(key, (refCounts.get(key) ?? 0) + 1);
+  }
+
+  return rows.map((row) => {
+    const reasons: string[] = [];
+    const base = {
+      invoiceId: row.invoiceId,
+      orderId: row.orderId,
+      lineId: row.lineId,
+      supplier: row.supplier,
+      token: row.token,
+    };
+
+    const required: Array<[string, string]> = [
+      [row.invoiceId, "invoiceId"],
+      [row.supplier, "supplier"],
+      [row.token, "token"],
+      [row.orderId, "orderId"],
+      [row.lineId, "lineId"],
+      [row.quantity, "quantity"],
+      [row.unitPrice, "unitPrice"],
+    ];
+    for (const [value, field] of required) {
+      if (typeof value !== "string" || !value.trim()) reasons.push(`Missing ${field}.`);
+    }
+
+    let quantity: ExactDecimal | null = null;
+    let unitPrice: ExactDecimal | null = null;
+    if (row.quantity?.trim()) {
+      try {
+        quantity = parseExactDecimal(row.quantity);
+      } catch {
+        reasons.push("Invalid quantity.");
+      }
+    }
+    if (row.unitPrice?.trim()) {
+      try {
+        unitPrice = parseExactDecimal(row.unitPrice);
+      } catch {
+        reasons.push("Invalid unit price.");
+      }
+    }
+
+    const key = `${row.orderId}\u0000${row.lineId}`;
+    if ((refCounts.get(key) ?? 0) > 1) {
+      reasons.push("Ambiguous order/line reference: multiple invoice rows match the same order line.");
+    }
+
+    const matchingOrders = scopedOrders.filter((order) => order.id === row.orderId);
+    if (matchingOrders.length === 0) {
+      reasons.push("Order reference not found for this treasury.");
+    } else if (matchingOrders.length > 1) {
+      reasons.push("Ambiguous order reference: multiple orders match.");
+    }
+
+    const order = matchingOrders.length === 1 ? matchingOrders[0] : null;
+    const line = order?.lines.find((candidate) => candidate.id === row.lineId) ?? null;
+    if (order && !line) {
+      reasons.push("Line reference not found on the referenced order.");
+    }
+    if (order && row.supplier !== order.supplier) {
+      reasons.push("Supplier does not match the referenced order.");
+    }
+    if (order && row.token !== order.token) {
+      reasons.push("Token does not match the referenced order.");
+    }
+
+    if (reasons.length > 0 || !order || !line || !quantity || !unitPrice) {
+      return {
+        ...base,
+        status: "unresolved" as const,
+        reasons,
+        quantityDifference: null,
+        priceDifference: null,
+        invoicedAmount: null,
+      };
+    }
+
+    const received = parseExactDecimal(order.receivedQuantities[line.id] ?? "0");
+    return {
+      ...base,
+      status: "matched" as const,
+      reasons: [],
+      quantityDifference: formatExactDecimal(subtractExactDecimals(quantity, received)),
+      priceDifference: formatExactDecimal(
+        subtractExactDecimals(unitPrice, parseExactDecimal(line.unitPrice)),
+      ),
+      invoicedAmount: formatExactDecimal(multiplyExactDecimals(quantity, unitPrice)),
+    };
+  });
+}
+
+export const SYNTHETIC_INVOICE_RECONCILIATION_EXAMPLE = {
+  treasuryId: "treasury-demo",
+  order: {
+    ...SYNTHETIC_PURCHASE_ORDER_EXAMPLE.order,
+  },
+  deliveries: [
+    { lineId: "paper", quantity: "2.5" },
+    { lineId: "pens", quantity: "2" },
+  ],
+  invoiceRows: [
+    {
+      invoiceId: "INV-001",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "", // filled by the script with the created order id
+      lineId: "paper",
+      quantity: "2.5",
+      unitPrice: "4.20",
+    },
+    {
+      invoiceId: "INV-001",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "",
+      lineId: "pens",
+      quantity: "3",
+      unitPrice: "1.50",
+    },
+    {
+      invoiceId: "INV-002",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "",
+      lineId: "paper",
+      quantity: "1",
+      unitPrice: "4.20",
+    },
+  ] as InvoiceRegisterRow[],
+};
+
 export const SYNTHETIC_PURCHASE_ORDER_EXAMPLE: {
   treasuryId: string;
   order: PurchaseOrderDraftInput;
