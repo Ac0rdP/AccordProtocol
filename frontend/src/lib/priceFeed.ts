@@ -73,3 +73,96 @@ export function formatFreshness(updatedAt: number, now: number = Date.now()): st
   if (mins < 60) return `${mins} min ago`;
   return `${Math.round(mins / 60)} h ago`;
 }
+
+export type HistoricalRate = {
+  token: string;
+  /** Reporting currency code, e.g. "USD". */
+  currency: string;
+  /** Currency units per one token unit. */
+  rate: number;
+  /** Unix ms timestamp the quote was observed. */
+  observedAt: number;
+  /** Identifier of the pricing source. */
+  source: string;
+};
+
+export type RateBook = Record<string, HistoricalRate[]>;
+
+function rateKey(token: string, currency: string): string {
+  return `${token.toUpperCase()}/${currency.toUpperCase()}`;
+}
+
+/**
+ * Reads dated token-to-currency quotes with source identifiers. Nonpositive
+ * rates and conflicting observations (same pair, time and source, different
+ * rate) are rejected.
+ */
+export function importHistoricalRates(rows: HistoricalRate[]): RateBook {
+  const book: RateBook = {};
+  for (const row of rows) {
+    if (!row.source) throw new Error("Rate is missing a source identifier");
+    if (!Number.isFinite(row.rate) || row.rate <= 0) {
+      throw new Error(`Nonpositive rate for ${row.token}/${row.currency}`);
+    }
+    const key = rateKey(row.token, row.currency);
+    const list = (book[key] ??= []);
+    const clash = list.find((r) => r.observedAt === row.observedAt && r.source === row.source);
+    if (clash) {
+      if (clash.rate !== row.rate) {
+        throw new Error(`Conflicting observations for ${key} at ${row.observedAt} from ${row.source}`);
+      }
+      continue;
+    }
+    list.push({ ...row, token: row.token.toUpperCase(), currency: row.currency.toUpperCase() });
+  }
+  for (const list of Object.values(book)) list.sort((a, b) => a.observedAt - b.observedAt);
+  return book;
+}
+
+/**
+ * Picks the latest quote at or before execution time that is no older than
+ * maxAgeMs. A quote observed after execution is never used.
+ */
+export function resolveRateAt(
+  book: RateBook,
+  token: string,
+  currency: string,
+  executedAt: number,
+  maxAgeMs: number,
+): HistoricalRate | null {
+  const list = book[rateKey(token, currency)] ?? [];
+  let best: HistoricalRate | null = null;
+  for (const quote of list) {
+    if (quote.observedAt <= executedAt) best = quote;
+  }
+  return best && executedAt - best.observedAt <= maxAgeMs ? best : null;
+}
+
+export type ValuationLabel = {
+  status: "ok" | "stale" | "missing";
+  /** Converted amount, or null when it cannot be valued. Never 0 for missing data. */
+  value: number | null;
+  currency: string;
+  /** Timestamp of the last available quote at or before execution, when known. */
+  lastAvailableAt: number | null;
+};
+
+/** Labels a converted amount so missing or stale quotes are not shown as zero value. */
+export function labelValuation(
+  book: RateBook,
+  token: string,
+  amount: number,
+  currency: string,
+  executedAt: number,
+  maxAgeMs: number,
+): ValuationLabel {
+  const list = book[rateKey(token, currency)] ?? [];
+  const earlier = list.filter((q) => q.observedAt <= executedAt);
+  const last = earlier.length > 0 ? earlier[earlier.length - 1] : null;
+  const lastAvailableAt = last ? last.observedAt : null;
+  if (!last) return { status: "missing", value: null, currency: currency.toUpperCase(), lastAvailableAt };
+  if (executedAt - last.observedAt > maxAgeMs) {
+    return { status: "stale", value: null, currency: currency.toUpperCase(), lastAvailableAt };
+  }
+  return { status: "ok", value: amount * last.rate, currency: currency.toUpperCase(), lastAvailableAt };
+}

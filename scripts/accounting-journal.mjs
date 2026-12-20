@@ -223,3 +223,50 @@ export function monthEndChecklist(journal, period, { categories = [] } = {}) {
   const completed = items.filter((item) => item.done).length;
   return { period, items, completed, total: items.length, complete: completed === items.length };
 }
+
+// General ledger for one account. Entries are sorted by execution date and
+// then posting id, so postings that share a date always land in the same
+// order. The running balance is kept per treasury and asset, never mixed.
+export function generalLedger(journal, account) {
+  const wanted = requireText(account, "account");
+  const entries = journal.postings
+    .flatMap((posting) =>
+      posting.lines
+        .filter((line) => line.account === wanted)
+        .map((line) => ({
+          postingId: posting.id,
+          date: posting.date,
+          treasury: posting.treasury,
+          asset: posting.asset,
+          category: line.category,
+          amount: line.amount,
+        })),
+    )
+    .sort((a, b) => (a.date === b.date ? (a.postingId < b.postingId ? -1 : a.postingId > b.postingId ? 1 : 0) : a.date < b.date ? -1 : 1));
+
+  const balances = new Map();
+  return entries.map((entry) => {
+    const key = `${entry.treasury}|${entry.asset}`;
+    const balance = (balances.get(key) ?? 0n) + parseAmount(entry.amount);
+    balances.set(key, balance);
+    return { ...entry, balance: formatAmount(balance) };
+  });
+}
+
+// Recompute running balances from the amounts and confirm they match, which
+// also catches entries that are out of order for the same timestamp.
+export function verifyRunningBalances(ledger) {
+  const balances = new Map();
+  let previous = null;
+  for (const entry of ledger) {
+    if (previous && (entry.date < previous.date || (entry.date === previous.date && entry.postingId < previous.postingId))) {
+      return false;
+    }
+    const key = `${entry.treasury}|${entry.asset}`;
+    const balance = (balances.get(key) ?? 0n) + parseAmount(entry.amount);
+    balances.set(key, balance);
+    if (formatAmount(balance) !== entry.balance) return false;
+    previous = entry;
+  }
+  return true;
+}
