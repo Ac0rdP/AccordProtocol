@@ -1003,7 +1003,7 @@ export function createForecastScenario(
 
 export function updateScenarioSchedule(
   scenario: ForecastScenario,
-  scheduleId: string,
+  scheduleId: RecurringSchedule["id"],
   patch: Partial<RecurringSchedule>,
 ): ForecastScenario {
   return {

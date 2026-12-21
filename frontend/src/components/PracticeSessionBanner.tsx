@@ -1,5 +1,3 @@
-import React from "react";
-
 export interface PracticeSessionBannerProps {
   visible: boolean;
   title?: string;
