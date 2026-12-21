@@ -24,9 +24,7 @@ use sqlx::{PgPool, types::Json as SqlJson};
 
 use crate::{
     AppState, admin,
-    alerts::{
-        Alert, AlertEngine, AlertEvent, Rule, RuleKind, StormSettings, parse_rule,
-    },
+    alerts::{Alert, AlertEngine, AlertEvent, Rule, RuleKind, StormSettings, parse_rule},
     proposals::{self, ApiError, ErrorDetail},
 };
 
@@ -60,7 +58,10 @@ fn rejected(details: Vec<ErrorDetail>) -> (StatusCode, Json<ApiError>) {
 }
 
 fn conflict(message: &'static str) -> (StatusCode, Json<ApiError>) {
-    (StatusCode::CONFLICT, Json(ApiError::new("CONFLICT", message)))
+    (
+        StatusCode::CONFLICT,
+        Json(ApiError::new("CONFLICT", message)),
+    )
 }
 
 fn not_found() -> (StatusCode, Json<ApiError>) {
@@ -165,13 +166,15 @@ pub(crate) async fn load_active(pool: &PgPool) -> sqlx::Result<Vec<Rule>> {
             .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|definition| match serde_json::from_value::<Rule>(definition.0) {
-            Ok(rule) => Some(rule),
-            Err(error) => {
-                tracing::warn!(%error, "skipping a stored alert rule that no longer parses");
-                None
-            }
-        })
+        .filter_map(
+            |definition| match serde_json::from_value::<Rule>(definition.0) {
+                Ok(rule) => Some(rule),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping a stored alert rule that no longer parses");
+                    None
+                }
+            },
+        )
         .collect())
 }
 
@@ -258,10 +261,13 @@ struct RuleInput {
 /// own `id` must then agree with it or be left out.
 fn parse_input(body: &Bytes, path_id: Option<&str>) -> Result<RuleInput, Vec<ErrorDetail>> {
     let invalid_body = |message: String| vec![proposals::detail("body", &message, "INVALID_BODY")];
-    let mut value: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| invalid_body(format!("must be a JSON object describing a rule: {error}")))?;
+    let mut value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
+        invalid_body(format!("must be a JSON object describing a rule: {error}"))
+    })?;
     let Some(object) = value.as_object_mut() else {
-        return Err(invalid_body("must be a JSON object describing a rule".to_owned()));
+        return Err(invalid_body(
+            "must be a JSON object describing a rule".to_owned(),
+        ));
     };
 
     let enabled = match object.remove("enabled") {
@@ -276,7 +282,10 @@ fn parse_input(body: &Bytes, path_id: Option<&str>) -> Result<RuleInput, Vec<Err
         }
     };
 
-    match (object.get("id").and_then(serde_json::Value::as_str), path_id) {
+    match (
+        object.get("id").and_then(serde_json::Value::as_str),
+        path_id,
+    ) {
         (Some(body_id), Some(path_id)) if body_id != path_id => {
             return Err(vec![proposals::detail(
                 "id",
@@ -288,7 +297,11 @@ fn parse_input(body: &Bytes, path_id: Option<&str>) -> Result<RuleInput, Vec<Err
             object.insert("id".to_owned(), serde_json::json!(path_id));
         }
         (None, None) => {
-            return Err(vec![proposals::detail("id", "is required", "INVALID_RULE_ID")]);
+            return Err(vec![proposals::detail(
+                "id",
+                "is required",
+                "INVALID_RULE_ID",
+            )]);
         }
         _ => {}
     }
@@ -377,9 +390,21 @@ pub(crate) async fn list(
     let offset = proposals::parse_integer(&raw, "offset", 0, 0, i64::MAX, &mut details);
     let status = one_of(&raw, "status", STATUSES, "INVALID_STATUS", &mut details);
     let kind = one_of(&raw, "type", KINDS, "INVALID_RULE_TYPE", &mut details);
-    let category = one_of(&raw, "category", CATEGORIES, "INVALID_CATEGORY", &mut details);
+    let category = one_of(
+        &raw,
+        "category",
+        CATEGORIES,
+        "INVALID_CATEGORY",
+        &mut details,
+    );
     let source = one_of(&raw, "source", SOURCES, "INVALID_SOURCE", &mut details);
-    let severity = one_of(&raw, "severity", SEVERITIES, "INVALID_SEVERITY", &mut details);
+    let severity = one_of(
+        &raw,
+        "severity",
+        SEVERITIES,
+        "INVALID_SEVERITY",
+        &mut details,
+    );
     if !details.is_empty() {
         return Err(rejected(details));
     }
@@ -397,8 +422,12 @@ pub(crate) async fn list(
         status
             .as_deref()
             .is_none_or(|status| (status == "active") == rule.enabled)
-            && kind.as_deref().is_none_or(|kind| kind == rule.rule.kind_name())
-            && category.as_deref().is_none_or(|category| category == rule.category)
+            && kind
+                .as_deref()
+                .is_none_or(|kind| kind == rule.rule.kind_name())
+            && category
+                .as_deref()
+                .is_none_or(|category| category == rule.category)
             && source.as_deref().is_none_or(|source| source == rule.source)
             && severity
                 .as_deref()
@@ -421,13 +450,12 @@ pub(crate) async fn list(
 }
 
 async fn fetch_managed(pool: &PgPool, id: &str) -> ApiResult<Option<ManagedRule>> {
-    let row: Option<RuleRow> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM alert_rules WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .map_err(internal_error)?;
+    let row: Option<RuleRow> =
+        sqlx::query_as(&format!("SELECT {COLUMNS} FROM alert_rules WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal_error)?;
     Ok(row.and_then(RuleRow::into_rule))
 }
 
@@ -474,14 +502,18 @@ pub(crate) async fn create(
     let id = input.rule.id.clone();
 
     if config_rule(&state, &id).is_some() {
-        return Err(conflict("A rule from the deployment configuration already uses this id"));
+        return Err(conflict(
+            "A rule from the deployment configuration already uses this id",
+        ));
     }
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_rules")
         .fetch_one(&state.pool)
         .await
         .map_err(internal_error)?;
     if existing >= MAX_MANAGED_RULES {
-        return Err(conflict("The limit of 200 managed alert rules has been reached"));
+        return Err(conflict(
+            "The limit of 200 managed alert rules has been reached",
+        ));
     }
 
     let row: Option<RuleRow> = sqlx::query_as(&format!(
@@ -640,9 +672,7 @@ fn dry_run(
     truncated: bool,
     limit: usize,
 ) -> DryRun {
-    events.sort_by(|a, b| {
-        (a.occurred_at(), a.key()).cmp(&(b.occurred_at(), b.key()))
-    });
+    events.sort_by(|a, b| (a.occurred_at(), a.key()).cmp(&(b.occurred_at(), b.key())));
     let rule_id = rule.id.clone();
     let engine = AlertEngine::new(vec![rule], settings);
     let events_evaluated = events.len();
@@ -721,11 +751,7 @@ fn test_params(state: &AppState, raw: &HashMap<String, String>) -> ApiResult<Tes
     })
 }
 
-async fn run_test(
-    state: &AppState,
-    rule: Rule,
-    params: TestParams,
-) -> ApiResult<Json<DryRun>> {
+async fn run_test(state: &AppState, rule: Rule, params: TestParams) -> ApiResult<Json<DryRun>> {
     let TestParams {
         limit,
         lookback,
@@ -902,7 +928,10 @@ mod tests {
 
         let error = parse_input(&body(SPEND), Some("other")).unwrap_err();
         assert_eq!(codes(&error), [("id".into(), "INVALID_RULE_ID".into())]);
-        assert!(parse_input(&body(without_id), None).is_err(), "create needs an id");
+        assert!(
+            parse_input(&body(without_id), None).is_err(),
+            "create needs an id"
+        );
     }
 
     #[test]
@@ -935,10 +964,22 @@ mod tests {
     #[test]
     fn names_the_field_that_failed_validation() {
         for (json, field) in [
-            (r#"{"id":"x","type":"spend_threshold","threshold":"-5","windowSecs":60}"#, "threshold"),
-            (r#"{"id":"x","type":"spend_threshold","threshold":"5","windowSecs":0}"#, "windowSecs"),
-            (r#"{"id":"x","type":"approval_burst","maxApprovals":0,"windowSecs":60}"#, "maxApprovals"),
-            (r#"{"id":"x","type":"off_hours_approval","startHour":5,"endHour":5}"#, "startHour"),
+            (
+                r#"{"id":"x","type":"spend_threshold","threshold":"-5","windowSecs":60}"#,
+                "threshold",
+            ),
+            (
+                r#"{"id":"x","type":"spend_threshold","threshold":"5","windowSecs":0}"#,
+                "windowSecs",
+            ),
+            (
+                r#"{"id":"x","type":"approval_burst","maxApprovals":0,"windowSecs":60}"#,
+                "maxApprovals",
+            ),
+            (
+                r#"{"id":"x","type":"off_hours_approval","startHour":5,"endHour":5}"#,
+                "startHour",
+            ),
             (
                 r#"{"id":"x","type":"spend_threshold","threshold":"5","windowSecs":99999999}"#,
                 "windowSecs",
@@ -949,7 +990,11 @@ mod tests {
             ),
         ] {
             let error = parse_input(&body(json), None).unwrap_err();
-            assert_eq!(codes(&error), [(field.into(), "INVALID_RULE".into())], "{json}");
+            assert_eq!(
+                codes(&error),
+                [(field.into(), "INVALID_RULE".into())],
+                "{json}"
+            );
         }
     }
 
@@ -979,11 +1024,21 @@ mod tests {
             transfer("t1", 500, at(10, 0)),
             transfer("t2", 400, at(10, 10)),
         ];
-        let run = dry_run(spend_rule(), StormSettings::default(), events, 24, false, 20);
+        let run = dry_run(
+            spend_rule(),
+            StormSettings::default(),
+            events,
+            24,
+            false,
+            20,
+        );
 
         assert_eq!(run.rule_id, "big");
         assert_eq!(run.events_evaluated, 3);
-        assert_eq!(run.would_fire, 1, "events are replayed oldest first: 500+400+600 >= 1000");
+        assert_eq!(
+            run.would_fire, 1,
+            "events are replayed oldest first: 500+400+600 >= 1000"
+        );
         assert_eq!(run.alerts[0].subject, "USDC");
         assert_eq!(run.alerts[0].fired_at, at(10, 20));
         assert_eq!(run.suppressed, 0);
@@ -1006,8 +1061,18 @@ mod tests {
         let events: Vec<AlertEvent> = (0..5)
             .map(|index| transfer(&format!("t{index}"), 2000, at(10, index)))
             .collect();
-        let cooling = dry_run(spend_rule(), StormSettings::default(), events, 24, false, 20);
-        assert_eq!(cooling.would_fire, 1, "the default 15 minute cooldown holds the rest back");
+        let cooling = dry_run(
+            spend_rule(),
+            StormSettings::default(),
+            events,
+            24,
+            false,
+            20,
+        );
+        assert_eq!(
+            cooling.would_fire, 1,
+            "the default 15 minute cooldown holds the rest back"
+        );
         assert_eq!(cooling.suppressed, 4);
     }
 
@@ -1040,7 +1105,10 @@ mod tests {
 
         assert!(engine.replace_managed(vec![spend_rule()]));
         assert_eq!(engine.rules().len(), 2);
-        assert!(!engine.replace_managed(vec![spend_rule()]), "no change, no reset");
+        assert!(
+            !engine.replace_managed(vec![spend_rule()]),
+            "no change, no reset"
+        );
 
         // A managed rule cannot shadow a configured one.
         let shadow = parse_input(
@@ -1062,7 +1130,12 @@ mod tests {
     fn editing_a_rule_discards_the_samples_counted_under_the_old_one() {
         let engine = AlertEngine::new(Vec::new(), StormSettings::default());
         engine.replace_managed(vec![spend_rule()]);
-        assert!(engine.evaluate(&transfer("a", 900, at(10, 0))).alerts.is_empty());
+        assert!(
+            engine
+                .evaluate(&transfer("a", 900, at(10, 0)))
+                .alerts
+                .is_empty()
+        );
 
         // Same id, lower threshold: the 900 counted before must not carry over.
         let edited = parse_input(
@@ -1072,6 +1145,11 @@ mod tests {
         .unwrap()
         .rule;
         engine.replace_managed(vec![edited]);
-        assert!(engine.evaluate(&transfer("b", 200, at(10, 5))).alerts.is_empty());
+        assert!(
+            engine
+                .evaluate(&transfer("b", 200, at(10, 5)))
+                .alerts
+                .is_empty()
+        );
     }
 }

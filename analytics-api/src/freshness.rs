@@ -323,7 +323,14 @@ mod tests {
 
     #[test]
     fn a_future_timestamp_never_gives_a_negative_lag() {
-        let row = item("n", "c", Some((1, now() + Duration::seconds(5))), None, now(), &SLO);
+        let row = item(
+            "n",
+            "c",
+            Some((1, now() + Duration::seconds(5))),
+            None,
+            now(),
+            &SLO,
+        );
 
         assert_eq!(row.ingestion_lag_seconds, Some(0.0));
     }

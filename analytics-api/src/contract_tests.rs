@@ -27,16 +27,14 @@ use sqlx::{
 use tower::ServiceExt;
 
 use crate::{
-    AppState, ReportConfig, ScopeConfig, alert_api, alert_rules, benchmarks, costs,
+    AppState, ReportConfig, ScopeConfig, alert_api, alert_rules,
     alerts::{
         Alert, AlertChannel, AlertEngine, AlertRuntime, ChannelFuture, StormSettings, Watcher,
         parse_rules,
     },
-    app,
-    billing,
-    branding,
+    app, benchmarks, billing, branding, costs, freshness, funnel, integrations, kpi,
     limits::{Limits, LimitsConfig},
-    freshness, funnel, integrations, kpi, proposals, report_api, spend, templates, workflows,
+    proposals, report_api, spend, templates, workflows,
 };
 
 const SPEC: &str = include_str!("../../docs/analytics-api.openapi.json");
@@ -262,8 +260,16 @@ fn openapi_query_parameters_match_the_validators() {
         ("/billing/plan", "put", billing::QUERY_PARAMS),
         ("/workflows/webhooks", "get", workflows::LIST_PARAMS),
         ("/workflows/webhooks", "post", workflows::WRITE_PARAMS),
-        ("/workflows/webhooks/{id}", "delete", workflows::WRITE_PARAMS),
-        ("/workflows/webhooks/{id}/test", "post", workflows::WRITE_PARAMS),
+        (
+            "/workflows/webhooks/{id}",
+            "delete",
+            workflows::WRITE_PARAMS,
+        ),
+        (
+            "/workflows/webhooks/{id}/test",
+            "post",
+            workflows::WRITE_PARAMS,
+        ),
         ("/alert-rules", "get", alert_rules::LIST_PARAMS),
         ("/freshness", "get", freshness::QUERY_PARAMS),
         ("/alert-rules/test", "post", alert_rules::TEST_PARAMS),
@@ -1459,7 +1465,10 @@ async fn send(
         .unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn first_detail(body: &Value) -> (&str, &str) {
@@ -1527,7 +1536,10 @@ async fn template_writes_need_a_target_when_several_are_served() {
 
 #[tokio::test]
 async fn template_writes_reject_oversized_bodies() {
-    let huge = format!(r#"{{"headerText":"{}"}}"#, "a".repeat(templates::MAX_BODY_BYTES));
+    let huge = format!(
+        r#"{{"headerText":"{}"}}"#,
+        "a".repeat(templates::MAX_BODY_BYTES)
+    );
     let (status, _) = send(
         &lazy_state(),
         "PUT",
@@ -1554,7 +1566,14 @@ async fn template_writes_require_the_admin_token_when_one_is_configured() {
     }
 
     // With the token the request is authorised and reaches validation.
-    let (status, body) = send(&state, "PUT", uri, r#"{"accentColor":"red"}"#, Some("s3cret")).await;
+    let (status, body) = send(
+        &state,
+        "PUT",
+        uri,
+        r#"{"accentColor":"red"}"#,
+        Some("s3cret"),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(first_detail(&body).1, "INVALID_COLOR");
 
@@ -1587,7 +1606,10 @@ async fn templates_can_be_created_listed_replaced_and_removed() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(created["brandName"], "Acme");
     assert_eq!(created["accentColor"], "#1a73e8");
-    assert_eq!(created["sections"], serde_json::json!(["transactions", "summary"]));
+    assert_eq!(
+        created["sections"],
+        serde_json::json!(["transactions", "summary"])
+    );
     assert_eq!(created["contractId"], "test-contract");
     assert!(created["headerText"].is_null());
 
@@ -1620,10 +1642,24 @@ async fn templates_can_be_created_listed_replaced_and_removed() {
         .collect();
     assert_eq!(names, ["other-contract", "test-contract"]);
 
-    let (_, page) = send(&state, "GET", "/report-templates?limit=1&offset=1", "", None).await;
+    let (_, page) = send(
+        &state,
+        "GET",
+        "/report-templates?limit=1&offset=1",
+        "",
+        None,
+    )
+    .await;
     assert_eq!(page["total"], 2);
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
-    let (_, narrowed) = send(&state, "GET", "/report-templates?contractId=test-contract", "", None).await;
+    let (_, narrowed) = send(
+        &state,
+        "GET",
+        "/report-templates?contractId=test-contract",
+        "",
+        None,
+    )
+    .await;
     assert_eq!(narrowed["total"], 1);
 
     let (status, _) = send(&state, "DELETE", uri, "", None).await;
@@ -1680,7 +1716,12 @@ async fn a_stored_template_brands_the_generated_report() {
     assert!(csv.contains("network,contract_id,proposal_id"));
     assert!(!csv.contains("token_total"));
     assert!(csv.trim_end().ends_with("footer,Confidential"));
-    assert!(report.render(ReportFormat::Pdf).unwrap().starts_with(b"%PDF-"));
+    assert!(
+        report
+            .render(ReportFormat::Pdf)
+            .unwrap()
+            .starts_with(b"%PDF-")
+    );
 
     db.cleanup().await;
 }
@@ -1688,7 +1729,8 @@ async fn a_stored_template_brands_the_generated_report() {
 // --- alert rule management ------------------------------------------------------
 
 const RULE_SPEND: &str = r#"{"id":"big-spend","type":"spend_threshold","token":"USDC","threshold":"1000","windowSecs":3600,"severity":"critical"}"#;
-const RULE_BURST: &str = r#"{"id":"burst","type":"approval_burst","maxApprovals":3,"windowSecs":600}"#;
+const RULE_BURST: &str =
+    r#"{"id":"burst","type":"approval_burst","maxApprovals":3,"windowSecs":600}"#;
 
 fn configured_rule() -> crate::alerts::Rule {
     parse_rules(r#"[{"id":"cfg-night","type":"off_hours_approval","startHour":22,"endHour":5}]"#)
@@ -1719,16 +1761,52 @@ async fn rule_writes_reject_bad_requests_before_touching_the_database() {
     for (body, field, code) in [
         ("not json", "body", "INVALID_BODY"),
         ("[]", "body", "INVALID_BODY"),
-        (r#"{"id":"bad id","type":"approval_burst","maxApprovals":3,"windowSecs":60}"#, "id", "INVALID_RULE_ID"),
-        (r#"{"id":"test","type":"approval_burst","maxApprovals":3,"windowSecs":60}"#, "id", "INVALID_RULE_ID"),
+        (
+            r#"{"id":"bad id","type":"approval_burst","maxApprovals":3,"windowSecs":60}"#,
+            "id",
+            "INVALID_RULE_ID",
+        ),
+        (
+            r#"{"id":"test","type":"approval_burst","maxApprovals":3,"windowSecs":60}"#,
+            "id",
+            "INVALID_RULE_ID",
+        ),
         (r#"{"id":"x","type":"nope"}"#, "type", "INVALID_RULE"),
-        (r#"{"id":"x","type":"spend_threshold","threshold":"-1","windowSecs":60}"#, "threshold", "INVALID_RULE"),
-        (r#"{"id":"x","type":"spend_threshold","threshold":"5","windowSecs":0}"#, "windowSecs", "INVALID_RULE"),
-        (r#"{"id":"x","type":"approval_burst","maxApprovals":0,"windowSecs":60}"#, "maxApprovals", "INVALID_RULE"),
-        (r#"{"id":"x","type":"off_hours_approval","startHour":4,"endHour":4}"#, "startHour", "INVALID_RULE"),
-        (r#"{"id":"x","type":"approval_burst","maxApprovals":1,"windowSecs":99999999}"#, "windowSecs", "INVALID_RULE"),
-        (r#"{"id":"x","type":"approval_burst","maxApprovals":1,"windowSecs":60,"colour":1}"#, "body", "INVALID_BODY"),
-        (r#"{"id":"x","type":"approval_burst","maxApprovals":1,"windowSecs":60,"enabled":"yes"}"#, "enabled", "INVALID_BODY"),
+        (
+            r#"{"id":"x","type":"spend_threshold","threshold":"-1","windowSecs":60}"#,
+            "threshold",
+            "INVALID_RULE",
+        ),
+        (
+            r#"{"id":"x","type":"spend_threshold","threshold":"5","windowSecs":0}"#,
+            "windowSecs",
+            "INVALID_RULE",
+        ),
+        (
+            r#"{"id":"x","type":"approval_burst","maxApprovals":0,"windowSecs":60}"#,
+            "maxApprovals",
+            "INVALID_RULE",
+        ),
+        (
+            r#"{"id":"x","type":"off_hours_approval","startHour":4,"endHour":4}"#,
+            "startHour",
+            "INVALID_RULE",
+        ),
+        (
+            r#"{"id":"x","type":"approval_burst","maxApprovals":1,"windowSecs":99999999}"#,
+            "windowSecs",
+            "INVALID_RULE",
+        ),
+        (
+            r#"{"id":"x","type":"approval_burst","maxApprovals":1,"windowSecs":60,"colour":1}"#,
+            "body",
+            "INVALID_BODY",
+        ),
+        (
+            r#"{"id":"x","type":"approval_burst","maxApprovals":1,"windowSecs":60,"enabled":"yes"}"#,
+            "enabled",
+            "INVALID_BODY",
+        ),
     ] {
         for (method, uri) in [
             ("POST", "/alert-rules"),
@@ -1737,7 +1815,11 @@ async fn rule_writes_reject_bad_requests_before_touching_the_database() {
         ] {
             let (status, response) = send(&state, method, uri, body, None).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri} {body}");
-            assert_eq!(first_detail(&response), (field, code), "{method} {uri} {body}");
+            assert_eq!(
+                first_detail(&response),
+                (field, code),
+                "{method} {uri} {body}"
+            );
         }
     }
 
@@ -1762,7 +1844,11 @@ async fn rule_paths_validate_the_id_and_the_body_must_agree_with_it() {
     ] {
         let (status, body) = send(&state, method, uri, RULE_BURST, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
-        assert_eq!(first_detail(&body), ("id", "INVALID_RULE_ID"), "{method} {uri}");
+        assert_eq!(
+            first_detail(&body),
+            ("id", "INVALID_RULE_ID"),
+            "{method} {uri}"
+        );
     }
 
     let (status, body) = send(&state, "PUT", "/alert-rules/other", RULE_BURST, None).await;
@@ -1810,13 +1896,23 @@ async fn rule_writes_need_the_admin_token_but_tests_and_reads_do_not() {
     assert_eq!(first_detail(&body).0, "id");
 
     // The dry-run changes nothing, so it is open: it is validated, not refused.
-    let (status, _) = send(&state, "POST", "/alert-rules/test?limit=0", RULE_BURST, None).await;
+    let (status, _) = send(
+        &state,
+        "POST",
+        "/alert-rules/test?limit=0",
+        RULE_BURST,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn rule_writes_reject_oversized_bodies() {
-    let huge = format!(r#"{{"id":"x","token":"{}"}}"#, "a".repeat(alert_rules::MAX_BODY_BYTES));
+    let huge = format!(
+        r#"{{"id":"x","token":"{}"}}"#,
+        "a".repeat(alert_rules::MAX_BODY_BYTES)
+    );
     let (status, _) = send(&lazy_state(), "POST", "/alert-rules", &huge, None).await;
 
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -1854,7 +1950,11 @@ async fn rules_can_be_created_listed_edited_paused_and_deleted() {
     assert_eq!(again["error"]["code"], "CONFLICT");
     let shadow = r#"{"id":"cfg-night","type":"approval_burst","maxApprovals":1,"windowSecs":60}"#;
     let (status, _) = send(&state, "POST", "/alert-rules", shadow, None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "a configured id cannot be reused");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a configured id cannot be reused"
+    );
 
     // Created paused: stored but not evaluated.
     let paused = r#"{"id":"burst","type":"approval_burst","maxApprovals":3,"windowSecs":600,"enabled":false}"#;
@@ -1910,14 +2010,25 @@ async fn rules_can_be_created_listed_edited_paused_and_deleted() {
             .any(|rule| rule.id == "big-spend" && matches!(&rule.kind, crate::alerts::RuleKind::SpendThreshold { threshold, .. } if threshold == "2500")),
         "the engine runs the edited rule"
     );
-    let (status, _) = send(&state, "PUT", "/alert-rules/ghost", r#"{"type":"approval_burst","maxApprovals":3,"windowSecs":600}"#, None).await;
+    let (status, _) = send(
+        &state,
+        "PUT",
+        "/alert-rules/ghost",
+        r#"{"type":"approval_burst","maxApprovals":3,"windowSecs":600}"#,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Pause and resume.
     let (status, paused) = send(&state, "POST", "/alert-rules/big-spend/pause", "", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(paused["enabled"], false);
-    assert_eq!(engine.rules().len(), 1, "a paused rule stops being evaluated");
+    assert_eq!(
+        engine.rules().len(),
+        1,
+        "a paused rule stops being evaluated"
+    );
     let (_, resumed) = send(&state, "POST", "/alert-rules/big-spend/resume", "", None).await;
     assert_eq!(resumed["enabled"], true);
     assert_eq!(engine.rules().len(), 2);
@@ -1984,10 +2095,38 @@ async fn a_rule_can_be_tested_against_recent_history_without_side_effects() {
     };
     let (state, _engine) = engine_state(db.state());
     let now = chrono::Utc::now();
-    insert_transfer(&db.pool, 1, "600", "USDC", &(now - chrono::Duration::hours(2)).to_rfc3339()).await;
-    insert_transfer(&db.pool, 2, "600", "USDC", &(now - chrono::Duration::hours(1)).to_rfc3339()).await;
-    insert_transfer(&db.pool, 3, "5000", "XLM", &(now - chrono::Duration::minutes(5)).to_rfc3339()).await;
-    insert_transfer(&db.pool, 4, "9000", "USDC", &(now - chrono::Duration::hours(100)).to_rfc3339()).await;
+    insert_transfer(
+        &db.pool,
+        1,
+        "600",
+        "USDC",
+        &(now - chrono::Duration::hours(2)).to_rfc3339(),
+    )
+    .await;
+    insert_transfer(
+        &db.pool,
+        2,
+        "600",
+        "USDC",
+        &(now - chrono::Duration::hours(1)).to_rfc3339(),
+    )
+    .await;
+    insert_transfer(
+        &db.pool,
+        3,
+        "5000",
+        "XLM",
+        &(now - chrono::Duration::minutes(5)).to_rfc3339(),
+    )
+    .await;
+    insert_transfer(
+        &db.pool,
+        4,
+        "9000",
+        "USDC",
+        &(now - chrono::Duration::hours(100)).to_rfc3339(),
+    )
+    .await;
 
     // A draft that was never saved.
     let (status, run) = send(
@@ -2001,12 +2140,25 @@ async fn a_rule_can_be_tested_against_recent_history_without_side_effects() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(run["ruleId"], "big-spend");
     assert_eq!(run["lookbackHours"], 24);
-    assert_eq!(run["eventsEvaluated"], 3, "the 100 hour old transfer is outside the window");
-    assert_eq!(run["wouldFire"], 0, "600 + 600 are 2 hours apart, outside the 1 hour window");
+    assert_eq!(
+        run["eventsEvaluated"], 3,
+        "the 100 hour old transfer is outside the window"
+    );
+    assert_eq!(
+        run["wouldFire"], 0,
+        "600 + 600 are 2 hours apart, outside the 1 hour window"
+    );
     assert_eq!(run["truncated"], false);
 
     let wide = RULE_SPEND.replace("3600", "86400");
-    let (_, run) = send(&state, "POST", "/alert-rules/test?contractId=test-contract", &wide, None).await;
+    let (_, run) = send(
+        &state,
+        "POST",
+        "/alert-rules/test?contractId=test-contract",
+        &wide,
+        None,
+    )
+    .await;
     assert_eq!(run["wouldFire"], 1);
     assert_eq!(run["alerts"][0]["subject"], "USDC");
     assert_eq!(run["alerts"][0]["severity"], "critical");
@@ -2024,12 +2176,26 @@ async fn a_rule_can_be_tested_against_recent_history_without_side_effects() {
     assert_eq!(long["eventsEvaluated"], 4);
     assert_eq!(long["wouldFire"], 2);
 
-    let (_, limited) = send(&state, "POST", "/alert-rules/test?contractId=test-contract&limit=1", &wide, None).await;
+    let (_, limited) = send(
+        &state,
+        "POST",
+        "/alert-rules/test?contractId=test-contract&limit=1",
+        &wide,
+        None,
+    )
+    .await;
     assert!(limited["alerts"].as_array().unwrap().len() <= 1);
 
     // A saved rule, by id.
     send(&state, "POST", "/alert-rules", &wide, None).await;
-    let (status, saved) = send(&state, "POST", "/alert-rules/big-spend/test?contractId=test-contract", "", None).await;
+    let (status, saved) = send(
+        &state,
+        "POST",
+        "/alert-rules/big-spend/test?contractId=test-contract",
+        "",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(saved["wouldFire"], 1);
     let (status, _) = send(&state, "POST", "/alert-rules/ghost/test", "", None).await;
@@ -2082,7 +2248,10 @@ async fn freshness_reports_each_pair_against_its_objectives() {
     assert_eq!(body["total"], 2);
     assert_eq!(body["limit"], 20);
     assert_eq!(body["slo"]["ingestionLagSeconds"], 120);
-    assert_eq!(body["status"], "breach", "one lagging pair breaches the overall status");
+    assert_eq!(
+        body["status"], "breach",
+        "one lagging pair breaches the overall status"
+    );
     assert!(body["generatedAt"].is_string());
     assert!(["ok", "breach", "unknown"].contains(&body["api"]["status"].as_str().unwrap()));
 
@@ -2313,7 +2482,11 @@ async fn kpis_report_period_over_period_deltas_and_are_idempotent() {
     assert_eq!(again["total"], 30);
 
     let (_, page) = get(&state, "/treasury/kpis?limit=5&offset=28").await;
-    assert_eq!(page["items"].as_array().unwrap().len(), 2, "last page is short");
+    assert_eq!(
+        page["items"].as_array().unwrap().len(),
+        2,
+        "last page is short"
+    );
 
     db.cleanup().await;
 }
@@ -2387,7 +2560,11 @@ async fn benchmarks_suppress_small_cohorts_and_never_name_a_peer() {
     }
 
     // Pagination slices the metrics.
-    let (_, page) = get(&open, "/benchmarks/peers?contractId=test-contract&limit=2&offset=3").await;
+    let (_, page) = get(
+        &open,
+        "/benchmarks/peers?contractId=test-contract&limit=2&offset=3",
+    )
+    .await;
     assert_eq!(page["total"], 4);
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
 
@@ -2469,7 +2646,10 @@ async fn costs_attribute_spend_and_drill_down() {
     );
     assert_eq!(number(&body["items"][0]["total"]), 90.0);
     assert_eq!(body["items"][0]["share"], 90.0);
-    assert_eq!(body["items"][2]["share"], 100.0, "XLM is judged against XLM only");
+    assert_eq!(
+        body["items"][2]["share"], 100.0,
+        "XLM is judged against XLM only"
+    );
     assert_eq!(number(&body["totals"][0]["total"]), 100.0);
 
     // Drill down: Payroll USDC spend, by proposer, then by recipient.
@@ -2497,7 +2677,11 @@ async fn costs_attribute_spend_and_drill_down() {
     assert_eq!(by_recipient["items"][0]["share"], 100.0);
 
     // Pages tile: the second page holds the remaining row.
-    let (_, page) = get(&state, "/costs/attribution?contractId=test-contract&limit=2&offset=2").await;
+    let (_, page) = get(
+        &state,
+        "/costs/attribution?contractId=test-contract&limit=2&offset=2",
+    )
+    .await;
     assert_eq!(page["total"], 3);
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
 

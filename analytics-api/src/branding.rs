@@ -113,9 +113,7 @@ fn unknown_parameters(
 }
 
 fn normalize_optional(value: Option<String>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 fn validate_hex_color(
@@ -126,9 +124,8 @@ fn validate_hex_color(
     let value = normalize_optional(raw)?;
     let lower = value.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    let valid = bytes.len() == 7
-        && bytes[0] == b'#'
-        && bytes[1..].iter().all(|b| b.is_ascii_hexdigit());
+    let valid =
+        bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit());
     if !valid {
         details.push(proposals::detail(
             field,
@@ -179,10 +176,7 @@ fn is_valid_hostname(host: &str) -> bool {
     })
 }
 
-fn validate_custom_domain(
-    raw: Option<String>,
-    details: &mut Vec<ErrorDetail>,
-) -> Option<String> {
+fn validate_custom_domain(raw: Option<String>, details: &mut Vec<ErrorDetail>) -> Option<String> {
     let value = normalize_optional(raw)?.to_ascii_lowercase();
     if !is_valid_hostname(&value) {
         details.push(proposals::detail(
@@ -298,7 +292,10 @@ fn resolve_target(
         }
         return None;
     }
-    Some((resolved.networks[0].clone(), resolved.contract_ids[0].clone()))
+    Some((
+        resolved.networks[0].clone(),
+        resolved.contract_ids[0].clone(),
+    ))
 }
 
 pub(crate) async fn list(
@@ -421,14 +418,13 @@ pub(crate) async fn delete(
     }
     let (network, contract_id) = target.unwrap();
 
-    let result = sqlx::query(
-        "DELETE FROM workspace_branding WHERE network = $1 AND contract_id = $2",
-    )
-    .bind(&network)
-    .bind(&contract_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    let result =
+        sqlx::query("DELETE FROM workspace_branding WHERE network = $1 AND contract_id = $2")
+            .bind(&network)
+            .bind(&contract_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
 
     Ok(Json(ResetResponse {
         network,

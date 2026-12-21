@@ -471,12 +471,7 @@ impl AlertEngine {
 
     /// Updates the rule's window with the event and reports whether the rule
     /// now matches.
-    fn observe(
-        &self,
-        state: &mut EngineState,
-        rule: &Rule,
-        event: &AlertEvent,
-    ) -> Option<Hit> {
+    fn observe(&self, state: &mut EngineState, rule: &Rule, event: &AlertEvent) -> Option<Hit> {
         match (&rule.kind, event) {
             (
                 RuleKind::SpendThreshold {
@@ -540,7 +535,12 @@ impl AlertEngine {
             ) => {
                 let count = push_sample(
                     state,
-                    (rule.id.clone(), network.clone(), contract_id.clone(), owner.clone()),
+                    (
+                        rule.id.clone(),
+                        network.clone(),
+                        contract_id.clone(),
+                        owner.clone(),
+                    ),
                     *occurred_at,
                     1,
                     secs(*window_secs),

@@ -135,7 +135,10 @@ fn resolve_target(
         }
         return None;
     }
-    Some((resolved.networks[0].clone(), resolved.contract_ids[0].clone()))
+    Some((
+        resolved.networks[0].clone(),
+        resolved.contract_ids[0].clone(),
+    ))
 }
 
 fn is_safe_webhook_url(raw: &str) -> bool {

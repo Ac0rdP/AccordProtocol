@@ -40,12 +40,12 @@ mod integrations;
 mod kpi;
 mod limits;
 mod mail;
+mod quorum_time;
 mod reports;
 mod schedule;
 mod scope;
 mod templates;
 mod workflows;
-mod quorum_time;
 
 #[cfg(test)]
 mod contract_tests;
@@ -1239,7 +1239,11 @@ mod owner_participation {
             data_query.push(" AND a.occurred_at <= ").push_bind(end);
         }
         data_query.push(" GROUP BY a.owner, a.network, a.contract_id ORDER BY a.owner ASC");
-        data_query.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+        data_query
+            .push(" LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
 
         let items: Vec<OwnerParticipationRow> = data_query
             .build_query_as()

@@ -420,7 +420,10 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
                                 CachedResponse {
                                     status: parts.status,
                                     content_type: parts.headers.get(header::CONTENT_TYPE).cloned(),
-                                    cache_control: parts.headers.get(header::CACHE_CONTROL).cloned(),
+                                    cache_control: parts
+                                        .headers
+                                        .get(header::CACHE_CONTROL)
+                                        .cloned(),
                                     body: bytes.clone(),
                                     stored: Instant::now(),
                                 },
