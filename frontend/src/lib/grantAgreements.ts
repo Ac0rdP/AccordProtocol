@@ -1,10 +1,22 @@
 export type GrantMilestoneStatus = "planned" | "accepted" | "paid";
 
+export type GrantMilestoneRevision = {
+  id: string;
+  /** Untrusted evidence reference. Always displayed as text, never as markup. */
+  reference: string;
+  /** ISO-8601 timestamp of when the evidence was attached. */
+  recordedAt: string;
+};
+
 export type GrantMilestone = {
   id: string;
   dueDate: string;
   amount: string;
   status: GrantMilestoneStatus;
+  revisions?: GrantMilestoneRevision[];
+  review?: GrantMilestoneReview;
+  payoutDraftId?: string;
+  pendingPaymentId?: string;
 };
 
 export type GrantAgreement = {
@@ -20,7 +32,43 @@ export type GrantAgreement = {
 
 export type GrantRegister = Record<string, GrantAgreement[]>;
 
-export type GrantReviewDecision = "accept" | "reject";
+export type GrantReviewDecision = "accept" | "reject" | "requestChanges";
+
+export type GrantMilestoneReview = {
+  /** The deliverable revision this decision was recorded against. */
+  revisionId?: string;
+  decision: GrantReviewDecision;
+  decidedAt?: string;
+};
+
+export type OverdueGrantMilestone = {
+  grantId: string;
+  treasury: string;
+  milestoneId: string;
+  dueDate: string;
+  amount: string;
+  beneficiary: string;
+  status: "overdue";
+};
+
+export type GrantPayoutDraft = {
+  id: string;
+  grantId: string;
+  milestoneId: string;
+  treasury: string;
+  to: string;
+  token: string;
+  amount: string;
+  description: string;
+  acceptedRevisionId?: string;
+  authorizesTransfer: false;
+};
+
+export type GrantPayoutDraftResult = {
+  register: GrantRegister;
+  draft: GrantPayoutDraft;
+  authorizesTransfer: false;
+};
 
 export type GrantReviewResult = {
   register: GrantRegister;
@@ -70,6 +118,37 @@ function day(value: string): void {
   }
 }
 
+function timestamp(value: string): void {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ||
+    Number.isNaN(Date.parse(value))
+  ) {
+    throw new Error("Use a valid ISO-8601 timestamp.");
+  }
+}
+
+function isReviewDecision(value: string): value is GrantReviewDecision {
+  return value === "accept" || value === "reject" || value === "requestChanges";
+}
+
+const UNTRUSTED_TEXT_ESCAPES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+/**
+ * Evidence references are untrusted. Escape markup characters so a reference
+ * such as `<img onerror=...>` is rendered as literal text instead of HTML.
+ */
+export function renderUntrustedGrantReference(reference: string): string {
+  required(reference, "An evidence reference is required.");
+  return reference.replace(/[&<>"']/g, (char) => UNTRUSTED_TEXT_ESCAPES[char]);
+}
+
 function validateMilestone(
   milestone: GrantMilestone,
   startDate: string,
@@ -86,6 +165,49 @@ function validateMilestone(
   parseUnits(milestone.amount);
   if (!MILESTONE_STATUSES.includes(milestone.status)) {
     throw new Error("Use a valid milestone status.");
+  }
+
+  if (milestone.revisions !== undefined) {
+    if (!Array.isArray(milestone.revisions)) {
+      throw new Error("Milestone revisions must be a list.");
+    }
+    const revisionIds = new Set<string>();
+    for (const revision of milestone.revisions) {
+      if (!revision || typeof revision !== "object") {
+        throw new Error("A milestone revision is invalid.");
+      }
+      required(revision.id, "A revision ID is required.");
+      if (revisionIds.has(revision.id)) {
+        throw new Error("Revision IDs must be unique within a milestone.");
+      }
+      revisionIds.add(revision.id);
+      required(revision.reference, "An evidence reference is required.");
+      timestamp(revision.recordedAt);
+    }
+  }
+
+  if (milestone.review !== undefined) {
+    if (
+      !milestone.review ||
+      typeof milestone.review !== "object" ||
+      !isReviewDecision(milestone.review.decision)
+    ) {
+      throw new Error("Use a valid review decision.");
+    }
+    if (milestone.review.revisionId !== undefined) {
+      required(milestone.review.revisionId, "A reviewed revision ID is required.");
+      if (!milestone.revisions?.some((item) => item.id === milestone.review?.revisionId)) {
+        throw new Error("A review must reference a recorded revision.");
+      }
+    }
+    if (milestone.review.decidedAt !== undefined) timestamp(milestone.review.decidedAt);
+  }
+
+  if (milestone.payoutDraftId !== undefined) {
+    required(milestone.payoutDraftId, "A payout draft ID is required.");
+  }
+  if (milestone.pendingPaymentId !== undefined) {
+    required(milestone.pendingPaymentId, "A pending payment ID is required.");
   }
 }
 
@@ -188,6 +310,134 @@ export function addGrantMilestone(
   return next;
 }
 
+/** #1151: incomplete milestones whose due date has arrived (the due date is inclusive). */
+export function listOverdueGrantMilestones(
+  register: GrantRegister,
+  activeTreasury: string,
+  asOf: string,
+): OverdueGrantMilestone[] {
+  day(asOf);
+  const overdue: OverdueGrantMilestone[] = [];
+  for (const grant of listGrantAgreements(register, activeTreasury)) {
+    for (const milestone of grant.milestones) {
+      if (milestone.status !== "planned") continue;
+      if (milestone.dueDate <= asOf) {
+        overdue.push({
+          grantId: grant.id,
+          treasury: activeTreasury,
+          milestoneId: milestone.id,
+          dueDate: milestone.dueDate,
+          amount: milestone.amount,
+          beneficiary: grant.beneficiary,
+          status: "overdue",
+        });
+      }
+    }
+  }
+  return overdue;
+}
+
+/** #1152: append a timestamped evidence reference while preserving earlier versions. */
+export function recordGrantMilestoneRevision(
+  register: GrantRegister,
+  activeTreasury: string,
+  grantId: string,
+  milestoneId: string,
+  revision: { id?: string; reference: string; recordedAt: string },
+): GrantRegister {
+  required(revision.reference, "An evidence reference is required.");
+  timestamp(revision.recordedAt);
+  const index = findGrantIndex(register, activeTreasury, grantId);
+  const next = cloneRegister(register);
+  const milestone = next[activeTreasury][index].milestones.find(
+    (item) => item.id === milestoneId,
+  );
+  if (!milestone) throw new Error("Milestone not found for the grant.");
+  if (milestone.status === "paid") throw new Error("Paid milestones are final.");
+
+  const prior = milestone.revisions ?? [];
+  const id = revision.id?.trim() || `rev-${prior.length + 1}`;
+  if (prior.some((item) => item.id === id)) {
+    throw new Error("Revision ID already exists for this milestone.");
+  }
+  milestone.revisions = [
+    ...prior,
+    { id, reference: revision.reference, recordedAt: revision.recordedAt },
+  ];
+
+  if (prior.length > 0) {
+    // A replacement revision invalidates any decision on the previous version.
+    delete milestone.review;
+    milestone.status = "planned";
+    delete milestone.payoutDraftId;
+  }
+  return next;
+}
+
+export function listGrantMilestoneRevisions(
+  register: GrantRegister,
+  activeTreasury: string,
+  grantId: string,
+  milestoneId: string,
+): GrantMilestoneRevision[] {
+  const index = findGrantIndex(register, activeTreasury, grantId);
+  const milestone = register[activeTreasury][index].milestones.find(
+    (item) => item.id === milestoneId,
+  );
+  if (!milestone) throw new Error("Milestone not found for the grant.");
+  return (milestone.revisions ?? []).map((revision) => ({ ...revision }));
+}
+
+/** #1153: record acceptance or requested changes against one specific revision. */
+export function recordGrantRevisionReviewDecision(
+  register: GrantRegister,
+  activeTreasury: string,
+  grantId: string,
+  milestoneId: string,
+  revisionId: string,
+  decision: GrantReviewDecision,
+  decidedAt?: string,
+): GrantReviewResult {
+  required(revisionId, "A revision ID is required to record a review decision.");
+  if (!isReviewDecision(decision)) throw new Error("Use a valid review decision.");
+  if (decidedAt !== undefined) timestamp(decidedAt);
+
+  const index = findGrantIndex(register, activeTreasury, grantId);
+  const next = cloneRegister(register);
+  const milestone = next[activeTreasury][index].milestones.find(
+    (item) => item.id === milestoneId,
+  );
+  if (!milestone) throw new Error("Milestone not found for the grant.");
+  if (milestone.status === "paid") throw new Error("Paid milestones are final.");
+
+  const revisions = milestone.revisions ?? [];
+  if (revisions.length === 0) {
+    throw new Error("Record a deliverable revision before reviewing a milestone.");
+  }
+  if (!revisions.some((item) => item.id === revisionId)) {
+    throw new Error("Review must reference a recorded revision.");
+  }
+  if (revisions[revisions.length - 1].id !== revisionId) {
+    throw new Error("A replacement revision requires fresh review.");
+  }
+
+  milestone.status = decision === "accept" ? "accepted" : "planned";
+  const review: GrantMilestoneReview = { revisionId, decision };
+  if (decidedAt !== undefined) review.decidedAt = decidedAt;
+  milestone.review = review;
+  delete milestone.payoutDraftId;
+  return {
+    register: next,
+    milestone: { ...milestone },
+    authorizesTransfer: false,
+  };
+}
+
+/**
+ * Backwards-compatible review entry point. When revisions exist, the decision
+ * applies to the latest one; otherwise it records a decision on an unreviewed
+ * milestone. Either way a review never authorizes a transfer.
+ */
 export function recordGrantReviewDecision(
   register: GrantRegister,
   activeTreasury: string,
@@ -195,18 +445,108 @@ export function recordGrantReviewDecision(
   milestoneId: string,
   decision: GrantReviewDecision,
 ): GrantReviewResult {
+  if (!isReviewDecision(decision)) throw new Error("Use a valid review decision.");
+  const index = findGrantIndex(register, activeTreasury, grantId);
+  const milestone = register[activeTreasury][index].milestones.find((item) => item.id === milestoneId);
+  if (!milestone) throw new Error("Milestone not found for the grant.");
+  const revisions = milestone.revisions ?? [];
+  if (revisions.length > 0) {
+    return recordGrantRevisionReviewDecision(
+      register,
+      activeTreasury,
+      grantId,
+      milestoneId,
+      revisions[revisions.length - 1].id,
+      decision,
+    );
+  }
+
+  const next = cloneRegister(register);
+  const target = next[activeTreasury][index].milestones.find(
+    (item) => item.id === milestoneId,
+  )!;
+  if (target.status === "paid") throw new Error("Paid milestones are final.");
+  target.status = decision === "accept" ? "accepted" : "planned";
+  target.review = { decision };
+  delete target.payoutDraftId;
+  return {
+    register: next,
+    milestone: { ...target },
+    authorizesTransfer: false,
+  };
+}
+
+/** Link a pending payment so a second payout draft can be blocked. */
+export function linkGrantMilestonePendingPayment(
+  register: GrantRegister,
+  activeTreasury: string,
+  grantId: string,
+  milestoneId: string,
+  paymentId: string,
+): GrantRegister {
+  required(paymentId, "A pending payment ID is required.");
+  const index = findGrantIndex(register, activeTreasury, grantId);
+  const next = cloneRegister(register);
+  const milestone = next[activeTreasury][index].milestones.find(
+    (item) => item.id === milestoneId,
+  );
+  if (!milestone) throw new Error("Milestone not found for the grant.");
+  if (milestone.pendingPaymentId && milestone.pendingPaymentId !== paymentId) {
+    throw new Error("A different pending payment is already linked to this milestone.");
+  }
+  milestone.pendingPaymentId = paymentId;
+  return next;
+}
+
+/** #1154: copy accepted review terms into a payout draft for the proposal form. */
+export function prepareGrantMilestonePayoutDraft(
+  register: GrantRegister,
+  activeTreasury: string,
+  grantId: string,
+  milestoneId: string,
+  draftId: string,
+): GrantPayoutDraftResult {
+  required(draftId, "A payout draft ID is required.");
   const index = findGrantIndex(register, activeTreasury, grantId);
   const next = cloneRegister(register);
   const grant = next[activeTreasury][index];
   const milestone = grant.milestones.find((item) => item.id === milestoneId);
   if (!milestone) throw new Error("Milestone not found for the grant.");
-  if (milestone.status === "paid") throw new Error("Paid milestones are final.");
-  milestone.status = decision === "accept" ? "accepted" : "planned";
-  return {
-    register: next,
-    milestone: { ...milestone },
+  if (milestone.status !== "accepted") {
+    throw new Error("Only accepted milestones can be prepared for payout.");
+  }
+  if (milestone.pendingPaymentId) {
+    throw new Error("A milestone with a linked pending payment cannot have a second draft.");
+  }
+  if (milestone.payoutDraftId) {
+    throw new Error("A payout draft already exists for this milestone.");
+  }
+  const review = milestone.review;
+  if (!review || review.decision !== "accept") {
+    throw new Error("Only accepted review terms can be copied into a payout draft.");
+  }
+  const revisions = milestone.revisions ?? [];
+  if (revisions.length > 0) {
+    const latest = revisions[revisions.length - 1];
+    if (review.revisionId && review.revisionId !== latest.id) {
+      throw new Error("A replacement revision requires fresh review.");
+    }
+  }
+
+  const draft: GrantPayoutDraft = {
+    id: draftId.trim(),
+    grantId: grant.id,
+    milestoneId: milestone.id,
+    treasury: activeTreasury,
+    to: grant.beneficiary,
+    token: grant.token,
+    amount: milestone.amount,
+    description: `Grant ${grant.id} milestone ${milestone.id} payout`,
+    acceptedRevisionId: review.revisionId,
     authorizesTransfer: false,
   };
+  milestone.payoutDraftId = draft.id;
+  return { register: next, draft, authorizesTransfer: false };
 }
 
 export function recordGrantMilestonePayment(
@@ -227,6 +567,8 @@ export function recordGrantMilestonePayment(
     throw new Error("Only accepted milestones with an executed transfer can be marked paid.");
   }
   milestone.status = "paid";
+  delete milestone.payoutDraftId;
+  delete milestone.pendingPaymentId;
   return next;
 }
 
@@ -257,4 +599,62 @@ export function summarizeGrant(
     accepted: formatUnits(accepted),
     paid: formatUnits(paid),
   };
+}
+
+/** Synthetic fixtures: no live treasury, wallet, or network access is needed. */
+export const syntheticGrantAgreementFixtures: GrantAgreement[] = [
+  {
+    id: "grant-deliverables",
+    treasury: "GSYNTHETICTREASURY",
+    beneficiary: "GBENEFICIARYDELIVERABLES",
+    token: "USDC",
+    awardLimit: "1000",
+    startDate: "2026-01-01",
+    endDate: "2027-12-31",
+    milestones: [
+      { id: "late", dueDate: "2026-02-01", amount: "100", status: "planned" },
+      {
+        id: "accepted",
+        dueDate: "2026-05-01",
+        amount: "200",
+        status: "accepted",
+        revisions: [
+          { id: "rev-1", reference: "ipfs://prototype", recordedAt: "2026-04-28T10:00:00Z" },
+        ],
+        review: { revisionId: "rev-1", decision: "accept" },
+      },
+      { id: "future", dueDate: "2027-01-01", amount: "300", status: "planned" },
+    ],
+  },
+  {
+    id: "grant-paid",
+    treasury: "GSYNTHETICTREASURY",
+    beneficiary: "GBENEFICIARYPAID",
+    token: "USDC",
+    awardLimit: "500",
+    startDate: "2026-01-01",
+    endDate: "2026-12-31",
+    milestones: [
+      {
+        id: "finished",
+        dueDate: "2026-03-01",
+        amount: "500",
+        status: "paid",
+        revisions: [
+          { id: "rev-1", reference: "ipfs://final-report", recordedAt: "2026-02-25T10:00:00Z" },
+        ],
+        review: { revisionId: "rev-1", decision: "accept" },
+      },
+    ],
+  },
+];
+
+export function createSyntheticGrantRegister(
+  activeTreasury = "GSYNTHETICTREASURY",
+): GrantRegister {
+  let register = createGrantRegister();
+  for (const grant of syntheticGrantAgreementFixtures) {
+    register = addGrantAgreement(register, activeTreasury, { ...grant, treasury: activeTreasury });
+  }
+  return register;
 }
