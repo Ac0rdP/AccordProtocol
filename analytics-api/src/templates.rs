@@ -252,7 +252,9 @@ fn validate(input: TemplateInput) -> Result<ValidTemplate, Vec<ErrorDetail>> {
         let host = url.strip_prefix("https://").unwrap_or_default();
         let clean = !host.is_empty()
             && !host.starts_with('/')
-            && !url.chars().any(|c| c.is_whitespace() || "\"'<>\\".contains(c));
+            && !url
+                .chars()
+                .any(|c| c.is_whitespace() || "\"'<>\\".contains(c));
         if !clean {
             details.push(invalid(
                 "logoUrl",
@@ -409,9 +411,8 @@ pub(crate) async fn list(
         .await
         .map_err(internal_error)?;
 
-    let mut rows = QueryBuilder::<Postgres>::new(format!(
-        "SELECT {COLUMNS} FROM report_templates WHERE TRUE"
-    ));
+    let mut rows =
+        QueryBuilder::<Postgres>::new(format!("SELECT {COLUMNS} FROM report_templates WHERE TRUE"));
     push_scope(&mut rows, "", &scope);
     rows.push(" ORDER BY network ASC, contract_id ASC LIMIT ");
     rows.push_bind(limit);
@@ -475,7 +476,9 @@ pub(crate) async fn put(
     reject_unknown(&raw, WRITE_PARAMS, &mut details);
     let target = target(&raw, &state.scope, &mut details);
     let template = match parse_body(&body) {
-        Ok(input) => validate(input).map_err(|errors| details.extend(errors)).ok(),
+        Ok(input) => validate(input)
+            .map_err(|errors| details.extend(errors))
+            .ok(),
         Err(error) => {
             details.push(error);
             None
@@ -643,10 +646,16 @@ mod tests {
             "INVALID_COLOR",
             "INVALID_SECTION",
         ] {
-            assert!(codes.contains(&expected.to_owned()), "{expected} in {codes:?}");
+            assert!(
+                codes.contains(&expected.to_owned()),
+                "{expected} in {codes:?}"
+            );
         }
         assert_eq!(
-            codes.iter().filter(|code| *code == "INVALID_SECTION").count(),
+            codes
+                .iter()
+                .filter(|code| *code == "INVALID_SECTION")
+                .count(),
             2,
             "unknown and repeated sections are reported once each"
         );
@@ -669,11 +678,18 @@ mod tests {
 
     #[test]
     fn unknown_body_fields_and_bad_json_are_invalid_bodies() {
-        for body in [r##"{"colour":"#fff"}"##, "not json", r#"{"sections":"summary"}"#] {
+        for body in [
+            r##"{"colour":"#fff"}"##,
+            "not json",
+            r#"{"sections":"summary"}"#,
+        ] {
             let error = parse_body(&Bytes::from(body.to_owned())).unwrap_err();
             assert_eq!(codes(&[error]), ["INVALID_BODY"], "{body}");
         }
-        assert!(parse_body(&Bytes::new()).is_ok(), "an empty body clears the template");
+        assert!(
+            parse_body(&Bytes::new()).is_ok(),
+            "an empty body clears the template"
+        );
     }
 
     #[test]
@@ -681,7 +697,12 @@ mod tests {
         let template = template(Some("{network} / {contract} / {period}"), None);
 
         assert_eq!(
-            template.resolve_title("default".into(), "testnet", "C1", "2026-09-01 to 2026-09-30"),
+            template.resolve_title(
+                "default".into(),
+                "testnet",
+                "C1",
+                "2026-09-01 to 2026-09-30"
+            ),
             "testnet / C1 / 2026-09-01 to 2026-09-30"
         );
         assert_eq!(

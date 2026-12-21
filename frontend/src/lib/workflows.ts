@@ -1,4 +1,4 @@
-import type { Proposal, RecurringPayment, Role } from "../types/accord";
+import type { Delegation, Owner, Proposal, RecurringPayment, Role } from "../types/accord";
 
 export type WebhookTargetType = "zapier" | "generic";
 
@@ -319,12 +319,12 @@ export async function testWorkflowWebhook(
 
 export type HandoverMembership = Record<string, number>;
 
-export type HandoverTaskStatus = "open" | "done" | "blocked";
+export type HandoverPlanTaskStatus = "open" | "done" | "blocked";
 
-export type HandoverTask = {
+export type HandoverPlanTask = {
   id: string;
   title: string;
-  status: HandoverTaskStatus;
+  status: HandoverPlanTaskStatus;
   /** Public proposal id this task references, if any. */
   proposalId?: number;
   /** Private; never exported. */
@@ -338,7 +338,7 @@ export type HandoverPlan = {
   contractId: string;
   /** Source membership and weights captured when the plan was previewed. */
   sourceMembership: HandoverMembership;
-  tasks: HandoverTask[];
+  tasks: HandoverPlanTask[];
 };
 
 export type HandoverDiff = {
@@ -428,7 +428,7 @@ export function verifyDepartureCompletion(input: {
 export type SanitizedHandoverChecklist = {
   network: string;
   contractId: string;
-  tasks: Array<{ id: string; title: string; status: HandoverTaskStatus; proposalId?: number }>;
+  tasks: Array<{ id: string; title: string; status: HandoverPlanTaskStatus; proposalId?: number }>;
 };
 
 /** Exports task status and public proposal references only. */

@@ -253,11 +253,7 @@ fn detail(field: &str, message: impl Into<String>, code: &'static str) -> ErrorD
     proposals::error_detail(field, message, code)
 }
 
-fn reject_unknown(
-    raw: &HashMap<String, String>,
-    allowed: &[&str],
-    details: &mut Vec<ErrorDetail>,
-) {
+fn reject_unknown(raw: &HashMap<String, String>, allowed: &[&str], details: &mut Vec<ErrorDetail>) {
     let mut unknown: Vec<&String> = raw
         .keys()
         .filter(|k| !allowed.contains(&k.as_str()))
@@ -350,7 +346,10 @@ pub(crate) async fn list(
     let mut details = Vec::new();
     reject_unknown(&raw, LIST_PARAMS, &mut details);
 
-    let category = raw.get("category").map(String::as_str).filter(|s| !s.is_empty());
+    let category = raw
+        .get("category")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
     if let Some(cat) = category {
         if cat != "all" && !CATEGORIES.contains(&cat) {
             details.push(detail(
@@ -466,7 +465,11 @@ pub(crate) async fn put(
     let input: InstallInput = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
-            details.push(detail("body", format!("Invalid JSON: {err}"), "INVALID_JSON"));
+            details.push(detail(
+                "body",
+                format!("Invalid JSON: {err}"),
+                "INVALID_JSON",
+            ));
             return Err(rejected(details));
         }
     };
