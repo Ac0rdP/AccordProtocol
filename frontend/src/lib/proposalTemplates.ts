@@ -661,6 +661,136 @@ export const SYNTHETIC_PURCHASE_ORDER_EXAMPLE: {
   timeZone: "America/New_York",
 };
 
+export type SupplierPaymentDraftLine = {
+  invoiceId: string;
+  orderId: string;
+  lineId: string;
+  quantity: string;
+  unitPrice: string;
+  amount: string;
+};
+
+export type SupplierPaymentDraft = {
+  treasuryId: string;
+  supplier: string;
+  token: string;
+  lines: SupplierPaymentDraftLine[];
+  total: string;
+  excluded: Array<{
+    invoiceId: string;
+    orderId: string;
+    lineId: string;
+    reasons: string[];
+  }>;
+  requiresReviewBeforeProposal: true;
+};
+
+export function buildSupplierPaymentDrafts(
+  treasuryId: string,
+  orders: PurchaseOrderDraft[],
+  rows: InvoiceRegisterRow[],
+): SupplierPaymentDraft[] {
+  const matches = matchInvoiceRegisterRows(treasuryId, orders, rows);
+  const grouped = new Map<string, SupplierPaymentDraft>();
+
+  matches.forEach((match, index) => {
+    const row = rows[index];
+    const key = `${match.supplier}\u0000${match.token}`;
+    const existing = grouped.get(key) ?? {
+      treasuryId,
+      supplier: match.supplier,
+      token: match.token,
+      lines: [] as SupplierPaymentDraftLine[],
+      total: "0",
+      excluded: [] as SupplierPaymentDraft["excluded"],
+      requiresReviewBeforeProposal: true as const,
+    };
+
+    const isDisputed =
+      match.status !== "matched" ||
+      match.quantityDifference !== "0" ||
+      match.priceDifference !== "0";
+
+    if (isDisputed) {
+      const reasons =
+        match.reasons.length > 0
+          ? match.reasons
+          : [
+              ...(match.quantityDifference !== "0"
+                ? [`Quantity difference requires review (${match.quantityDifference}).`]
+                : []),
+              ...(match.priceDifference !== "0"
+                ? [`Price difference requires review (${match.priceDifference}).`]
+                : []),
+            ];
+      existing.excluded.push({
+        invoiceId: match.invoiceId,
+        orderId: match.orderId,
+        lineId: match.lineId,
+        reasons,
+      });
+    } else {
+      const quantity = normalizeExact(row.quantity);
+      const unitPrice = normalizeExact(row.unitPrice);
+      const amount = formatExactDecimal(
+        multiplyExactDecimals(parseExactDecimal(quantity), parseExactDecimal(unitPrice)),
+      );
+      existing.lines.push({
+        invoiceId: match.invoiceId,
+        orderId: match.orderId,
+        lineId: match.lineId,
+        quantity,
+        unitPrice,
+        amount,
+      });
+      existing.total = formatExactDecimal(
+        addExactDecimals(parseExactDecimal(existing.total), parseExactDecimal(amount)),
+      );
+    }
+
+    grouped.set(key, existing);
+  });
+
+  return [...grouped.values()].filter(
+    (draft) => draft.lines.length > 0 || draft.excluded.length > 0,
+  );
+}
+
+function normalizeExact(value: string): string {
+  return formatExactDecimal(parseExactDecimal(value));
+}
+
+export const SYNTHETIC_SUPPLIER_PAYMENT_DRAFT_EXAMPLE = {
+  treasuryId: "treasury-demo",
+  order: {
+    ...SYNTHETIC_PURCHASE_ORDER_EXAMPLE.order,
+  },
+  deliveries: [
+    { lineId: "paper", quantity: "2.5" },
+    { lineId: "pens", quantity: "2" },
+  ],
+  invoiceRows: [
+    {
+      invoiceId: "INV-100",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "",
+      lineId: "paper",
+      quantity: "2.5",
+      unitPrice: "4.20",
+    },
+    {
+      invoiceId: "INV-100",
+      supplier: "Example Office Supply",
+      token: "USDC",
+      orderId: "",
+      lineId: "pens",
+      quantity: "3",
+      unitPrice: "1.50",
+    },
+  ] as InvoiceRegisterRow[],
+};
+
 export const SYNTHETIC_INVOICE_RECONCILIATION_EXAMPLE = {
   treasuryId: "treasury-demo",
   order: {
