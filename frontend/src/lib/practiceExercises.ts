@@ -103,7 +103,7 @@ export function validateExercise(exercise: PracticeExercise): ExerciseValidation
         code: "STEP_FAILED",
         message: error instanceof Error ? error.message : String(error),
       });
-      return;
+      break;
     }
   }
   if (issues.length > 0) return { ok: false, issues };

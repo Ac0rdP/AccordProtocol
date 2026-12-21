@@ -57,7 +57,9 @@ pub(crate) fn min_peers_from_env() -> anyhow::Result<usize> {
         Err(_) => Ok(DEFAULT_MIN_PEERS),
         Ok(value) => match value.trim().parse::<usize>() {
             Ok(peers) if peers >= FLOOR_MIN_PEERS => Ok(peers),
-            _ => anyhow::bail!("BENCHMARK_MIN_PEERS must be an integer of at least {FLOOR_MIN_PEERS}"),
+            _ => anyhow::bail!(
+                "BENCHMARK_MIN_PEERS must be an integer of at least {FLOOR_MIN_PEERS}"
+            ),
         },
     }
 }

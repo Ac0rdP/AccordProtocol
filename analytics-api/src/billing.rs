@@ -171,7 +171,10 @@ fn resolve_target(
         }
         return None;
     }
-    Some((resolved.networks[0].clone(), resolved.contract_ids[0].clone()))
+    Some((
+        resolved.networks[0].clone(),
+        resolved.contract_ids[0].clone(),
+    ))
 }
 
 fn is_valid_email(email: &str) -> bool {
@@ -421,9 +424,8 @@ mod tests {
 
     #[test]
     fn rejects_unknown_plan_tiers_and_bad_emails() {
-        let errs =
-            validate_plan_input(br#"{"planTier":"platinum","billingEmail":"bad-email"}"#)
-                .unwrap_err();
+        let errs = validate_plan_input(br#"{"planTier":"platinum","billingEmail":"bad-email"}"#)
+            .unwrap_err();
         let codes: Vec<&str> = errs.iter().map(|e| e.code).collect();
         assert!(codes.contains(&"INVALID_PLAN_TIER"));
         assert!(codes.contains(&"INVALID_EMAIL"));

@@ -317,7 +317,10 @@ impl TreasuryReport {
                     }
                 }
                 Section::TokenTotals => {
-                    row(&mut writer, &["section", "token", "category", "total", "count"])?;
+                    row(
+                        &mut writer,
+                        &["section", "token", "category", "total", "count"],
+                    )?;
                     for total in &self.token_totals {
                         row(
                             &mut writer,
@@ -332,7 +335,10 @@ impl TreasuryReport {
                     }
                 }
                 Section::CategoryTotals => {
-                    row(&mut writer, &["section", "token", "category", "total", "count"])?;
+                    row(
+                        &mut writer,
+                        &["section", "token", "category", "total", "count"],
+                    )?;
                     for total in &self.category_totals {
                         row(
                             &mut writer,
@@ -829,8 +835,14 @@ mod tests {
         let transactions = text.find("network,contract_id,proposal_id").unwrap();
         let totals = text.find("token_total,USDC,,1500.0000000,2").unwrap();
         assert!(transactions < totals, "sections follow the template order");
-        assert!(!text.contains("category_total"), "dropped sections are absent");
-        assert!(!text.contains("summary,network"), "dropped sections are absent");
+        assert!(
+            !text.contains("category_total"),
+            "dropped sections are absent"
+        );
+        assert!(
+            !text.contains("summary,network"),
+            "dropped sections are absent"
+        );
         assert!(text.trim_end().ends_with("footer,Acme Inc. - confidential"));
     }
 
@@ -856,8 +868,8 @@ mod tests {
     #[test]
     fn branded_pdf_is_a_real_document_and_differs_from_the_default() {
         let plain = report(vec![line(1, "500.0000000"), line(2, "1000.0000000")]).to_pdf();
-        let branded = branded(&["summary", "token_totals", "category_totals", "transactions"])
-            .to_pdf();
+        let branded =
+            branded(&["summary", "token_totals", "category_totals", "transactions"]).to_pdf();
 
         assert!(branded.starts_with(b"%PDF-"));
         assert!(branded.len() > 500);
