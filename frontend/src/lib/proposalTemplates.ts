@@ -212,6 +212,54 @@ export function addExactDecimals(values: readonly ExactDecimalInput[]): string {
   return formatExactDecimal(negative ? -sum : sum, maxScale, negative);
 }
 
+function alignExactDecimals(
+  a: ExactDecimalInput,
+  b: ExactDecimalInput,
+): { aVal: bigint; bVal: bigint; scale: number } {
+  const parsedA = parseExactDecimal(a);
+  const parsedB = parseExactDecimal(b);
+  const scale = Math.max(parsedA.scale, parsedB.scale);
+
+  const aFactor = 10n ** BigInt(scale - parsedA.scale);
+  const bFactor = 10n ** BigInt(scale - parsedB.scale);
+
+  const aAbs = parsedA.scaled * aFactor;
+  const bAbs = parsedB.scaled * bFactor;
+
+  return {
+    aVal: parsedA.negative ? -aAbs : aAbs,
+    bVal: parsedB.negative ? -bAbs : bAbs,
+    scale,
+  };
+}
+
+/**
+ * Compares two exact decimal values without floating-point conversion.
+ * Returns -1 if a < b, 0 if a == b, and 1 if a > b.
+ */
+export function compareExactDecimals(
+  a: ExactDecimalInput,
+  b: ExactDecimalInput,
+): -1 | 0 | 1 {
+  const { aVal, bVal } = alignExactDecimals(a, b);
+  if (aVal < bVal) return -1;
+  if (aVal > bVal) return 1;
+  return 0;
+}
+
+/**
+ * Subtracts b from a using exact bigint arithmetic, preserving maximum decimal scale.
+ */
+export function subtractExactDecimals(
+  a: ExactDecimalInput,
+  b: ExactDecimalInput,
+): string {
+  const { aVal, bVal, scale } = alignExactDecimals(a, b);
+  const diff = aVal - bVal;
+  const negative = diff < 0n;
+  return formatExactDecimal(negative ? -diff : diff, scale, negative);
+}
+
 /**
  * Validates and formats a single non-negative exact decimal value.
  */
@@ -714,3 +762,399 @@ export const SYNTHETIC_PURCHASE_ORDERS: readonly PurchaseOrder[] = [
     description: "Prototype GPU sandbox",
   },
 ];
+
+export type SupplierCredit = {
+  id: string;
+  /** Treasury identifier — kept strictly separate per treasury. */
+  treasury: string;
+  supplierId: string;
+  supplierName: string;
+  /** Token symbol (normalized uppercase, e.g. USDC, XLM). */
+  token: string;
+  /** Exact positive credit token amount. */
+  amount: ExactDecimalInput;
+  createdAt: string;
+  reference: string;
+  /** Order ID this credit was applied to, once consumed. */
+  appliedOrderId?: string;
+  /** Exact token amount consumed when applied. */
+  appliedAmount?: string;
+};
+
+export type CreditApplicationRequest = {
+  creditId: string;
+  orderId: string;
+};
+
+export type OrderPayableSummary = {
+  orderId: string;
+  treasury: string;
+  supplierId: string;
+  supplierName: string;
+  token: string;
+  quantity: string;
+  grossTokenAmount: string;
+  appliedCreditAmount: string;
+  netPayableAmount: string;
+  appliedCreditIds: string[];
+};
+
+export type AppliedCreditRecord = {
+  creditId: string;
+  orderId: string;
+  treasury: string;
+  supplierId: string;
+  token: string;
+  appliedAmount: string;
+  remainingOrderPayable: string;
+};
+
+export type SupplierCreditApplicationResult =
+  | {
+      ok: true;
+      credits: SupplierCredit[];
+      orderPayables: OrderPayableSummary[];
+      appliedRecords: AppliedCreditRecord[];
+    }
+  | { ok: false; error: string };
+
+/**
+ * Lists unconsumed supplier credits, optionally filtered by treasury, supplier, and token.
+ */
+export function getAvailableSupplierCredits(
+  credits: readonly SupplierCredit[],
+  filters: { treasury?: string; supplierId?: string; token?: string } = {},
+): SupplierCredit[] {
+  const treasuryNorm = filters.treasury?.trim().toLowerCase();
+  const supplierNorm = filters.supplierId?.trim().toLowerCase();
+  const tokenNorm = filters.token?.trim().toUpperCase();
+
+  return credits.filter((credit) => {
+    if (credit.appliedOrderId) return false;
+    if (treasuryNorm && credit.treasury.trim().toLowerCase() !== treasuryNorm) {
+      return false;
+    }
+    if (supplierNorm && credit.supplierId.trim().toLowerCase() !== supplierNorm) {
+      return false;
+    }
+    if (tokenNorm && credit.token.trim().toUpperCase() !== tokenNorm) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Applies supplier credit references to open purchase orders in the same
+ * treasury, supplier, and token. Prevents reusing an already-consumed credit
+ * or reducing an order's payable amount below zero, while preserving exact
+ * quantities and token amounts throughout calculations.
+ */
+export function applySupplierCredits(
+  orders: readonly PurchaseOrder[],
+  credits: readonly SupplierCredit[],
+  applications: readonly CreditApplicationRequest[],
+): SupplierCreditApplicationResult {
+  const orderById = new Map<string, PurchaseOrder>();
+  const payableState = new Map<
+    string,
+    {
+      order: PurchaseOrder;
+      quantity: string;
+      gross: string;
+      applied: string;
+      remaining: string;
+      appliedCreditIds: string[];
+    }
+  >();
+
+  for (const order of orders) {
+    const id = order.id.trim();
+    if (!id) {
+      return { ok: false, error: "Purchase order ID cannot be empty." };
+    }
+    if (orderById.has(id)) {
+      return { ok: false, error: `Duplicate purchase order ID "${id}".` };
+    }
+    if (!order.treasury.trim()) {
+      return {
+        ok: false,
+        error: `Purchase order "${id}" is missing a treasury.`,
+      };
+    }
+
+    const quantity = normalizeNonNegativeExact(
+      order.quantity,
+      `quantity on order ${id}`,
+    );
+    const gross = normalizeNonNegativeExact(
+      order.tokenAmount,
+      `tokenAmount on order ${id}`,
+    );
+    orderById.set(id, order);
+    payableState.set(id, {
+      order,
+      quantity,
+      gross,
+      applied: "0",
+      remaining: gross,
+      appliedCreditIds: [],
+    });
+  }
+
+  const creditState = new Map<string, SupplierCredit>();
+  for (const credit of credits) {
+    const id = credit.id.trim();
+    if (!id) {
+      return { ok: false, error: "Supplier credit ID cannot be empty." };
+    }
+    if (creditState.has(id)) {
+      return { ok: false, error: `Duplicate supplier credit ID "${id}".` };
+    }
+    if (!credit.treasury.trim()) {
+      return {
+        ok: false,
+        error: `Supplier credit "${id}" is missing a treasury.`,
+      };
+    }
+
+    let exactAmount: string;
+    try {
+      exactAmount = normalizeNonNegativeExact(
+        credit.amount,
+        `amount on credit ${id}`,
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    if (compareExactDecimals(exactAmount, "0") <= 0) {
+      return {
+        ok: false,
+        error: `Supplier credit "${id}" must have a positive amount.`,
+      };
+    }
+
+    creditState.set(id, {
+      ...credit,
+      id,
+      treasury: credit.treasury.trim(),
+      supplierId: credit.supplierId.trim(),
+      supplierName: credit.supplierName.trim(),
+      token: credit.token.trim().toUpperCase(),
+      amount: exactAmount,
+    });
+  }
+
+  const appliedRecords: AppliedCreditRecord[] = [];
+
+  for (const req of applications) {
+    const creditId = req.creditId.trim();
+    const orderId = req.orderId.trim();
+
+    const credit = creditState.get(creditId);
+    if (!credit) {
+      return {
+        ok: false,
+        error: `Supplier credit "${creditId}" was not found.`,
+      };
+    }
+    if (credit.appliedOrderId) {
+      return {
+        ok: false,
+        error: `Supplier credit "${creditId}" has already been applied to order "${credit.appliedOrderId}" and cannot be reused.`,
+      };
+    }
+
+    const orderEntry = payableState.get(orderId);
+    if (!orderEntry) {
+      return {
+        ok: false,
+        error: `Purchase order "${orderId}" was not found.`,
+      };
+    }
+    const { order } = orderEntry;
+
+    if (!isOpenPurchaseOrder(order)) {
+      return {
+        ok: false,
+        error: `Cannot apply credit "${creditId}" to closed order "${orderId}" (status: ${order.status}).`,
+      };
+    }
+
+    if (
+      order.treasury.trim().toLowerCase() !==
+      credit.treasury.trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        error: `Treasury mismatch: credit "${creditId}" belongs to "${credit.treasury}" and cannot be applied to order "${orderId}" in "${order.treasury}".`,
+      };
+    }
+
+    if (
+      order.supplierId.trim().toLowerCase() !==
+      credit.supplierId.trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        error: `Supplier mismatch: credit "${creditId}" (${credit.supplierId}) cannot be applied to order "${orderId}" (${order.supplierId}).`,
+      };
+    }
+
+    const orderToken = order.token.trim().toUpperCase();
+    if (orderToken !== credit.token) {
+      return {
+        ok: false,
+        error: `Token mismatch: credit "${creditId}" is denominated in ${credit.token}, but order "${orderId}" is in ${orderToken}.`,
+      };
+    }
+
+    const creditAmount = String(credit.amount);
+    if (compareExactDecimals(creditAmount, orderEntry.remaining) > 0) {
+      return {
+        ok: false,
+        error: `Credit "${creditId}" (${creditAmount} ${credit.token}) exceeds remaining payable balance (${orderEntry.remaining} ${orderToken}) on order "${orderId}" and cannot reduce payable below zero.`,
+      };
+    }
+
+    const nextRemaining = subtractExactDecimals(
+      orderEntry.remaining,
+      creditAmount,
+    );
+    const nextApplied = addExactDecimals([orderEntry.applied, creditAmount]);
+
+    orderEntry.remaining = nextRemaining;
+    orderEntry.applied = nextApplied;
+    orderEntry.appliedCreditIds.push(creditId);
+
+    creditState.set(creditId, {
+      ...credit,
+      appliedOrderId: orderId,
+      appliedAmount: creditAmount,
+    });
+
+    appliedRecords.push({
+      creditId,
+      orderId,
+      treasury: credit.treasury,
+      supplierId: credit.supplierId,
+      token: credit.token,
+      appliedAmount: creditAmount,
+      remainingOrderPayable: nextRemaining,
+    });
+  }
+
+  const orderPayables: OrderPayableSummary[] = Array.from(
+    payableState.values(),
+  ).map((entry) => ({
+    orderId: entry.order.id,
+    treasury: entry.order.treasury.trim(),
+    supplierId: entry.order.supplierId.trim(),
+    supplierName: entry.order.supplierName.trim(),
+    token: entry.order.token.trim().toUpperCase(),
+    quantity: entry.quantity,
+    grossTokenAmount: entry.gross,
+    appliedCreditAmount: entry.applied,
+    netPayableAmount: entry.remaining,
+    appliedCreditIds: [...entry.appliedCreditIds],
+  }));
+
+  return {
+    ok: true,
+    credits: Array.from(creditState.values()),
+    orderPayables,
+    appliedRecords,
+  };
+}
+
+/**
+ * Convenience wrapper to apply a single credit reference to a purchase order.
+ */
+export function applySingleSupplierCredit(
+  orders: readonly PurchaseOrder[],
+  credits: readonly SupplierCredit[],
+  creditId: string,
+  orderId: string,
+): SupplierCreditApplicationResult {
+  return applySupplierCredits(orders, credits, [{ creditId, orderId }]);
+}
+
+/**
+ * Applies valid supplier credits to open orders and generates payment proposal
+ * templates reflecting exact post-credit net payable amounts per (treasury, supplier, token).
+ */
+export function buildPostCreditPaymentTemplates(
+  orders: readonly PurchaseOrder[],
+  credits: readonly SupplierCredit[],
+  applications: readonly CreditApplicationRequest[],
+  options: AgingReportOptions = {},
+):
+  | { ok: true; report: OpenOrderAgingReport; templates: PaymentProposalTemplate[] }
+  | { ok: false; error: string } {
+  const applied = applySupplierCredits(orders, credits, applications);
+  if (!applied.ok) return applied;
+
+  const payableByOrderId = new Map<string, OrderPayableSummary>(
+    applied.orderPayables.map((p) => [p.orderId, p]),
+  );
+
+  const adjustedOrders: PurchaseOrder[] = orders.map((order) => {
+    const summary = payableByOrderId.get(order.id.trim());
+    if (!summary) return order;
+    return {
+      ...order,
+      tokenAmount: summary.netPayableAmount,
+    };
+  });
+
+  const report = buildOpenOrderAgingReport(adjustedOrders, options);
+  const templates = buildPaymentProposalTemplates(report);
+  return { ok: true, report, templates };
+}
+
+/**
+ * Synthetic supplier credit fixtures across multiple treasuries and tokens
+ * so contributors can verify credit application and guardrails offline.
+ */
+export const SYNTHETIC_SUPPLIER_CREDITS: readonly SupplierCredit[] = [
+  {
+    id: "CRD-101",
+    treasury: "Primary Treasury",
+    supplierId: "sup-acme",
+    supplierName: "Acme Cloud",
+    token: "USDC",
+    amount: "250.5000001",
+    createdAt: "2026-06-10",
+    reference: "CM-ACME-SLA-JUNE",
+  },
+  {
+    id: "CRD-102",
+    treasury: "Primary Treasury",
+    supplierId: "sup-ledger-audit",
+    supplierName: "Ledger Audit Co",
+    token: "XLM",
+    amount: "1500.25",
+    createdAt: "2026-05-20",
+    reference: "CM-AUDIT-RETAINER-ADJ",
+  },
+  {
+    id: "CRD-103",
+    treasury: "R&D Treasury",
+    supplierId: "sup-acme",
+    supplierName: "Acme Cloud",
+    token: "USDC",
+    amount: "100.75",
+    createdAt: "2026-06-05",
+    reference: "CM-RD-GPU-REBATE",
+  },
+];
+
+export const SYNTHETIC_CREDIT_APPLICATIONS: readonly CreditApplicationRequest[] =
+  [
+    { creditId: "CRD-101", orderId: "PO-1001" },
+    { creditId: "CRD-102", orderId: "PO-1004" },
+    { creditId: "CRD-103", orderId: "PO-2001" },
+  ];
