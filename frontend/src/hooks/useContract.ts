@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   getOwners,
+  getRoles,
   getProposalsPaged,
   getThreshold,
   getTotalWeight,
@@ -14,6 +15,7 @@ import {
   computeMonthlyOutflow,
 } from "../lib/contract";
 import type { DashboardStat, Owner, Proposal } from "../types/accord";
+import { getOwnerLabel } from "../lib/ownerLabels";
 
 type ContractState = {
   proposals: Proposal[];
@@ -27,7 +29,10 @@ type ContractState = {
   lastSuccessAt: number | null;
 };
 
-export function useContract(walletAddress: string | null): ContractState {
+export function useContract(
+  walletAddress: string | null,
+  activeContractId: string,
+): ContractState {
   const [tick, setTick] = useState(0);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [owners, setOwners] = useState<Owner[]>([]);
@@ -92,17 +97,26 @@ export function useContract(walletAddress: string | null): ContractState {
           })
         );
 
+        const ownerRoles = await Promise.all(
+          ownerAddrs.map((addr: string) => getRoles(addr, ownerAddrs))
+        );
+
         if (cancelled) return;
 
         setProposals(proposalsWithApproval);
         setOwnerAddresses(ownerAddrs);
         const ownerWeights = await Promise.all(
-          ownerAddrs.map(async (addr) => { const w = await getOwnerWeight(addr); return Number(w); })
+          ownerAddrs.map(async (addr: string) => {
+            const w = await getOwnerWeight(addr);
+            return Number(w);
+          })
         );
         setOwners(
-          ownerAddrs.map((addr, i) => ({
+          ownerAddrs.map((addr: string, i: number) => ({
             address: `${addr.slice(0, 6)}...${addr.slice(-4)}`,
-            label: addr === walletAddress ? "You" : `Signer ${i + 1}`,
+            fullAddress: addr,
+            label: getOwnerLabel(addr) ?? (addr === walletAddress ? "You" : `Signer ${i + 1}`),
+            roles: ownerRoles[i] ?? [],
             weight: ownerWeights[i] ?? 0,
           }))
         );
@@ -157,7 +171,7 @@ export function useContract(walletAddress: string | null): ContractState {
     return () => {
       cancelled = true;
     };
-  }, [tick, walletAddress]);
+  }, [activeContractId, tick, walletAddress]);
 
   return {
     proposals,

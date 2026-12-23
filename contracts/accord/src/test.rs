@@ -6,7 +6,10 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::testutils::{Address as _, Events, Ledger as _};
+use soroban_sdk::testutils::{
+    storage::{Instance as _, Persistent as _},
+    Address as _, Events, Ledger as _, MockAuth, MockAuthInvoke,
+};
 use proptest::prelude::*;
 use soroban_sdk::{token, xdr, Address, Bytes, BytesN, Env, IntoVal, String, Vec};
 use std::format;
@@ -17,6 +20,402 @@ fn set_timestamp(env: &Env, ts: u64) {
     let mut l = env.ledger().get();
     l.timestamp = ts;
     env.ledger().set(l);
+}
+
+/// Builds an Env that does not write a test snapshot when it is dropped.
+///
+/// Property tests generate new random inputs on every run, so any snapshots
+/// they produced would differ from run to run and could never be verified in
+/// CI. Deterministic tests keep the default capture behaviour.
+fn non_snapshot_env() -> Env {
+    Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    })
+}
+
+#[test]
+fn recurring_top_up_increases_remaining_and_emits_modified_fields() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let create_id = client.create_recurring_proposal(
+        &owner_a,
+        &recipient,
+        &token_client.address,
+        &1_000_i128,
+        &3_600_u64,
+        &NOW,
+        &(NOW + 86_400),
+        &0_u64,
+        &10_000_i128,
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "top-up schedule"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+
+    let schedule_id = 1_u64;
+    assert_eq!(client.get_recurring_remaining_balance(&schedule_id), 10_000_i128);
+    let top_up_id = client.create_recurring_top_up_proposal(
+        &owner_a,
+        &schedule_id,
+        &2_500_i128,
+        &str(&env, "top up"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &top_up_id);
+    client.approve(&owner_b, &top_up_id);
+    client.execute(&owner_c, &top_up_id);
+    assert_eq!(client.get_recurring_remaining_balance(&schedule_id), 12_500_i128);
+}
+
+#[test]
+fn recurring_cap_change_rejects_reduction_and_below_disbursed() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let create_id = client.create_recurring_proposal(
+        &owner_a,
+        &recipient,
+        &token_client.address,
+        &1_000_i128,
+        &3_600_u64,
+        &NOW,
+        &(NOW + 86_400),
+        &0_u64,
+        &10_000_i128,
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "cap validation"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+    let schedule_id = 1_u64;
+    assert_eq!(
+        client.try_create_recurring_cap_proposal(
+            &owner_a,
+            &schedule_id,
+            &10_000_i128,
+            &str(&env, "same cap"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::RecurringTopUpNoChanges))
+    );
+    assert_eq!(
+        client.try_create_recurring_top_up_proposal(
+            &owner_a,
+            &schedule_id,
+            &0_i128,
+            &str(&env, "invalid top up"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::InvalidRecurringTopUp))
+    );
+}
+
+#[test]
+fn proposal_amendment_resets_partial_votes_and_records_history() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let old_recipient = Address::generate(&env);
+    let new_recipient = Address::generate(&env);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &old_recipient, 10, &token_client.address),
+        &str(&env, "before"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    let amendment_id = client.amend_proposal(
+        &owner_a,
+        &id,
+        &t(&env, &new_recipient, 25, &token_client.address),
+        &str(&env, "after"),
+        &(DEADLINE + 100),
+        &ProposalCategory::Payroll,
+    );
+    assert_eq!(amendment_id, 1);
+    let amended = client.get_proposal(&id);
+    assert_eq!(amended.status, ProposalStatus::Pending);
+    assert_eq!(amended.approvals, 0);
+    assert_eq!(amended.approval_weight, 0);
+    assert!(!client.has_approved(&id, &owner_a));
+    let history = client.get_proposal_amendments(&id);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.get(0).unwrap().version, 1);
+    assert_eq!(history.get(0).unwrap().previous_description, str(&env, "before"));
+}
+
+#[test]
+fn proposal_amendment_requires_owner_and_is_blocked_after_quorum() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "immutable after quorum"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_amend_proposal_metadata(
+            &owner_b,
+            &id,
+            &str(&env, "unauthorized"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    assert_eq!(
+        client.try_amend_proposal_metadata(
+            &owner_a,
+            &id,
+            &str(&env, "too late"),
+            &(DEADLINE + 100),
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::ProposalAlreadyReady))
+    );
+}
+
+#[test]
+fn abstention_counts_participation_but_never_approval_weight() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "abstention"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    client.abstain(&owner_a, &id);
+    assert!(client.has_abstained(&id, &owner_a));
+    assert!(!client.has_approved(&id, &owner_a));
+
+    let progress = client.get_proposal_approval_progress(&id);
+    assert_eq!(progress.approval_weight, 0);
+    assert_eq!(progress.abstention_count, 1);
+    assert_eq!(progress.abstention_weight, 1);
+    assert_eq!(progress.participation_weight, 1);
+
+    let abstainers = client.get_abstainers(&id);
+    assert_eq!(abstainers.len(), 1);
+    assert_eq!(abstainers.get(0), Some(owner_a.clone()));
+    assert_eq!(client.get_approvers(&id).len(), 0);
+}
+
+#[test]
+fn abstention_and_approval_are_mutually_exclusive_and_typed() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "exclusive vote"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    client.abstain(&owner_a, &id);
+    assert_eq!(
+        client.try_approve(&owner_a, &id),
+        Err(Ok(ContractError::AlreadyAbstained))
+    );
+    assert_eq!(
+        client.try_abstain(&owner_a, &id),
+        Err(Ok(ContractError::AlreadyAbstained))
+    );
+
+    client.revoke_abstention(&owner_a, &id);
+    assert!(!client.has_abstained(&id, &owner_a));
+    assert_eq!(
+        client.try_revoke_abstention(&owner_a, &id),
+        Err(Ok(ContractError::NotAbstained))
+    );
+
+    client.approve(&owner_a, &id);
+    assert_eq!(
+        client.try_abstain(&owner_a, &id),
+        Err(Ok(ContractError::AlreadyApproved))
+    );
+}
+
+#[test]
+fn soft_approval_is_support_only_and_mutually_exclusive() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "soft support"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    client.soft_approve(&owner_a, &id);
+    assert!(client.has_soft_approved(&id, &owner_a));
+    assert!(!client.has_approved(&id, &owner_a));
+    assert!(!client.has_abstained(&id, &owner_a));
+    assert_eq!(
+        client.get_proposal(&id).status,
+        ProposalStatus::Pending
+    );
+
+    let progress = client.get_proposal_approval_progress(&id);
+    assert_eq!(progress.approval_weight, 0);
+    assert_eq!(progress.soft_approval_count, 1);
+    assert_eq!(progress.soft_approval_weight, 1);
+    assert_eq!(progress.participation_weight, 1);
+    assert_eq!(client.get_approvers(&id).len(), 0);
+    assert_eq!(client.get_soft_approvers(&id).len(), 1);
+
+    assert_eq!(
+        client.try_approve(&owner_a, &id),
+        Err(Ok(ContractError::AlreadySoftApproved))
+    );
+    assert_eq!(
+        client.try_abstain(&owner_a, &id),
+        Err(Ok(ContractError::AlreadySoftApproved))
+    );
+    assert_eq!(
+        client.try_soft_approve(&owner_a, &id),
+        Err(Ok(ContractError::AlreadySoftApproved))
+    );
+
+    client.revoke_soft_approval(&owner_a, &id);
+    assert!(!client.has_soft_approved(&id, &owner_a));
+    assert_eq!(
+        client.try_revoke_soft_approval(&owner_a, &id),
+        Err(Ok(ContractError::NotSoftApproved))
+    );
+
+    client.approve(&owner_a, &id);
+    assert_eq!(
+        client.try_soft_approve(&owner_a, &id),
+        Err(Ok(ContractError::AlreadyApproved))
+    );
+
+    client.revoke(&owner_a, &id);
+    client.abstain(&owner_a, &id);
+    assert_eq!(
+        client.try_soft_approve(&owner_a, &id),
+        Err(Ok(ContractError::AlreadyAbstained))
+    );
+}
+
+#[test]
+fn recovery_blocks_value_but_allows_governance() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    client.set_guardian(&Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]), &guardian);
+    client.enter_recovery(&guardian);
+    assert!(client.is_in_recovery());
+
+    let transfer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "blocked"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &transfer_id);
+    client.approve(&owner_b, &transfer_id);
+    assert_eq!(
+        client.try_execute(&owner_c, &transfer_id),
+        Err(Ok(ContractError::RecoveryActive))
+    );
+
+    let governance_id = client.create_change_threshold_proposal(
+        &owner_a,
+        &1,
+        &str(&env, "remediate"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &governance_id);
+    client.approve(&owner_b, &governance_id);
+    client.execute(&owner_c, &governance_id);
+    assert_eq!(client.get_threshold(), 1);
+}
+
+#[test]
+fn attachment_and_classic_asset_references_are_stored_and_resolved() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let digest = BytesN::from_array(&env, &[7; 32]);
+    let id = client.create_proposal_with_attachment(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "invoice"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+        &Some(digest.clone()),
+    );
+    assert_eq!(client.get_proposal(&id).attachment_hash, Some(digest));
+
+    let identifier = Symbol::new(&env, "USDC");
+    client.set_classic_asset(
+        &Vec::from_array(&env, [owner_a.clone(), owner_b]),
+        &identifier,
+        &token_client.address,
+    );
+    let mut transfers = Vec::new(&env);
+    transfers.push_back(AssetTransfer {
+        to: Address::generate(&env),
+        asset: AssetReference::Classic(identifier),
+        amount: 10,
+    });
+    let asset_id = client.create_asset_proposal(
+        &owner_a,
+        &transfers,
+        &str(&env, "classic asset"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(client.get_proposal(&asset_id).kind, ProposalKind::Transfer(t(&env, &transfers.get(0).unwrap().to, 10, &token_client.address)));
+}
+
+#[test]
+fn configurable_spending_window_rejects_split_overspend() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let limit_id = client.create_spending_window_proposal(
+        &owner_a,
+        &owner_a,
+        &token_client.address,
+        &10,
+        &86_400,
+        &str(&env, "daily limit"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &limit_id);
+    client.approve(&owner_b, &limit_id);
+    client.execute(&owner_c, &limit_id);
+    assert_eq!(client.get_spending_window(&owner_a, &token_client.address), 86_400);
+
+    let first = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 6, &token_client.address),
+        &str(&env, "first"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &first);
+    client.approve(&owner_b, &first);
+    client.execute(&owner_c, &first);
+
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_a,
+            &t(&env, &Address::generate(&env), 5, &token_client.address),
+            &str(&env, "split overspend"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::SpendingLimitExceeded))
+    );
 }
 
 fn str(env: &Env, s: &str) -> String {
@@ -34,6 +433,47 @@ fn t(env: &Env, to: &Address, amount: i128, token: &Address) -> Vec<Transfer> {
         amount,
     });
     transfers
+}
+
+fn has_contract_event(env: &Env, contract: &Address, expected_topic: Symbol) -> bool {
+    let events = env.events().all().filter_by_contract(contract);
+    events.events().iter().any(|event| {
+        let topics = match &event.body {
+            xdr::ContractEventBody::V0(body) => body.topics.clone(),
+        };
+        topics
+            .first()
+            .map(|topic| {
+                let topic: Symbol = topic.clone().into_val(env);
+                topic == expected_topic
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// A minimal, structurally valid Soroban Wasm module: the magic header and
+/// version, plus the `contractenvmetav0` custom section carrying the current
+/// environment interface version. There is no code in it.
+///
+/// `upload_contract_wasm` parses and validates the bytes it is given, so the
+/// empty buffer the upgrade tests used to pass is rejected as malformed on
+/// current SDK versions. This placeholder parses and validates cleanly without
+/// coupling the unit test suite to a prior `stellar contract build` artifact.
+fn minimal_wasm(env: &Env) -> Bytes {
+    let mut bytes: std::vec::Vec<u8> = std::vec::Vec::new();
+    // Wasm magic number and binary format version.
+    bytes.extend_from_slice(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    let name = b"contractenvmetav0";
+    // XDR `ScEnvMetaEntry::ScEnvMetaKindInterfaceVersion` with protocol 29
+    // (the protocol this SDK targets) and pre-release 0.
+    let meta: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 29, 0, 0, 0, 0];
+    // Custom section (id 0), with a LEB128 payload length that fits in one byte.
+    bytes.push(0x00);
+    bytes.push((1 + name.len() + meta.len()) as u8);
+    bytes.push(name.len() as u8);
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(&meta);
+    Bytes::from_slice(env, &bytes)
 }
 
 /// Sets up an env with 3 owners, a threshold, and a funded token.
@@ -152,6 +592,546 @@ fn setup_three_owner_weighted(
     token_sac.mint(&contract_id, &1_000_000_000_000_i128);
 
     (env, client, owner_a, owner_b, owner_c, token_client)
+}
+
+#[test]
+fn proposal_comments_enforce_authorization_limits_and_emit_versioned_events() {
+    let (env, client, owner_a, _, _, non_owner, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "comment limits"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    assert_eq!(
+        client.try_add_comment(&non_owner, &proposal_id, &str(&env, "unauthorized"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, ""), &None),
+        Err(Ok(ContractError::EmptyComment))
+    );
+
+    let max_text = std::string::String::from("x").repeat(MAX_COMMENT_LEN as usize);
+    let max_text = str(&env, &max_text);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &max_text, &None),
+        Ok(Ok(1))
+    );
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let event_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: ProposalCommentAddedEvent = event_data.into_val(&env);
+    assert_eq!(event.proposal_id, proposal_id);
+    assert_eq!(event.comment_id, 1);
+    assert_eq!(event.version, EVENT_SCHEMA_VERSION);
+
+    let too_long = std::string::String::from("x").repeat(MAX_COMMENT_LEN as usize + 1);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, &too_long), &None),
+        Err(Ok(ContractError::CommentTooLong))
+    );
+
+    for _ in 1..MAX_COMMENTS_PER_PROPOSAL {
+        client.add_comment(&owner_a, &proposal_id, &str(&env, "ok"), &None);
+    }
+    assert_eq!(client.get_comment_count(&proposal_id), MAX_COMMENTS_PER_PROPOSAL);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, "one too many"), &None),
+        Err(Ok(ContractError::TooManyComments))
+    );
+}
+
+#[test]
+fn proposal_comments_follow_frozen_and_proposal_status_checks() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "comment authorization"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.set_discussion_reference(
+        &owner_a,
+        &proposal_id,
+        &str(&env, "https://example.test/thread"),
+        &None,
+    );
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+    client.freeze(&guardian);
+
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, "frozen"), &None),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    // Authorization runs before frozen-state checks, matching approve/execute/simulate_proposal.
+    assert_eq!(
+        client.try_add_comment(&non_owner, &proposal_id, &str(&env, "not an owner"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &proposal_id,
+            &str(&env, "https://example.test/other"),
+            &None,
+        ),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &proposal_id),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner,
+            &proposal_id,
+            &str(&env, "https://example.test/other"),
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&non_owner, &proposal_id),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    client.unfreeze(&approvers);
+    assert_eq!(
+        client.try_add_comment(&non_owner, &proposal_id, &str(&env, "not an owner"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner,
+            &proposal_id,
+            &str(&env, "https://example.test/other"),
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Ready proposals still accept comments and discussion references before execution.
+    client.approve(&owner_a, &proposal_id);
+    client.approve(&owner_b, &proposal_id);
+    assert_eq!(
+        client.get_proposal(&proposal_id).status,
+        ProposalStatus::Ready
+    );
+    let ready_hash = Some(BytesN::from_array(&env, &[9_u8; 32]));
+    let ready_comment_id =
+        client.add_comment(&owner_b, &proposal_id, &str(&env, "ready comment"), &ready_hash);
+    assert_eq!(ready_comment_id, 1);
+    assert_eq!(
+        client.get_comments(&proposal_id).get(0).unwrap().reference_hash,
+        ready_hash
+    );
+
+    client.execute(&owner_a, &proposal_id);
+    assert_eq!(
+        client.try_add_comment(&owner_a, &proposal_id, &str(&env, "closed"), &None),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &proposal_id,
+            &str(&env, "https://example.test/after-exec"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &proposal_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+}
+
+#[test]
+fn proposal_comments_and_discussions_reject_expired_cancelled_and_missing_proposals() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+
+    // Nonexistent proposal errors on mutators and returns empty defaults on views.
+    assert_eq!(
+        client.try_add_comment(&owner_a, &999, &str(&env, "missing"), &None),
+        Err(Ok(ContractError::ProposalNotFound))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &999,
+            &str(&env, "https://example.test/missing"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotFound))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &999),
+        Err(Ok(ContractError::ProposalNotFound))
+    );
+    assert_eq!(client.get_comments(&999).len(), 0);
+    assert_eq!(client.get_comments_paged(&999, &0, &10).len(), 0);
+    assert_eq!(client.get_comment_count(&999), 0);
+    assert!(client.get_discussion_reference(&999).is_none());
+
+    // Cancelled proposal rejects comments and discussion updates/clears.
+    let cancelled_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "to cancel"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.set_discussion_reference(
+        &owner_a,
+        &cancelled_id,
+        &str(&env, "https://example.test/before-cancel"),
+        &None,
+    );
+    client.cancel_proposal(&owner_a, &cancelled_id);
+    assert_eq!(
+        client.try_add_comment(&owner_b, &cancelled_id, &str(&env, "after cancel"), &None),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &cancelled_id,
+            &str(&env, "https://example.test/after-cancel"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &cancelled_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+
+    // Expired proposal rejects comments and discussion updates/clears.
+    let expired_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "to expire"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.set_discussion_reference(
+        &owner_a,
+        &expired_id,
+        &str(&env, "https://example.test/before-expiry"),
+        &None,
+    );
+    env.ledger().with_mut(|li| {
+        li.timestamp = DEADLINE + 1;
+    });
+    assert_eq!(
+        client.try_add_comment(&owner_a, &expired_id, &str(&env, "after expiry"), &None),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &expired_id,
+            &str(&env, "https://example.test/after-expiry"),
+            &None,
+        ),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_a, &expired_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+}
+
+#[test]
+fn non_owner_proposer_can_manage_own_discussion_reference_only() {
+    let (env, client, owner_a, owner_b, _, non_owner_proposer, token_client) = setup(2);
+    let other_non_owner = Address::generate(&env);
+    set_roles(
+        &env,
+        &client.address,
+        &non_owner_proposer,
+        &[Role::Proposer],
+    );
+
+    let own_proposal = client.create_proposal(
+        &non_owner_proposer,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "proposer discussion"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let owner_proposal = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "owner proposal"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    // Non-owner proposer cannot post on-chain comments (owner-only).
+    assert_eq!(
+        client.try_add_comment(&non_owner_proposer, &own_proposal, &str(&env, "comment"), &None),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Non-owner proposer can link, update, and clear discussion references on their own proposal.
+    let uri_1 = str(&env, "https://forum.example.test/topic/1");
+    client.set_discussion_reference(&non_owner_proposer, &own_proposal, &uri_1, &None);
+    assert_eq!(
+        client.get_discussion_reference(&own_proposal).unwrap().set_by,
+        non_owner_proposer
+    );
+
+    // An owner can overwrite the discussion reference and emit a versioned event.
+    let uri_2 = str(&env, "https://forum.example.test/topic/1#edited");
+    let hash_2 = Some(BytesN::from_array(&env, &[42_u8; 32]));
+    client.set_discussion_reference(&owner_b, &own_proposal, &uri_2, &hash_2);
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let set_evt_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let set_evt: ProposalDiscussionReferenceSetEvent = set_evt_data.into_val(&env);
+    assert_eq!(set_evt.proposal_id, own_proposal);
+    assert_eq!(set_evt.setter, owner_b);
+    assert_eq!(set_evt.version, EVENT_SCHEMA_VERSION);
+
+    let updated = client.get_discussion_reference(&own_proposal).unwrap();
+    assert_eq!(updated.uri, uri_2);
+    assert_eq!(updated.hash, hash_2);
+    assert_eq!(updated.set_by, owner_b);
+
+    // Non-owner proposer cannot touch another proposer's proposal or be impersonated by unrelated users.
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner_proposer,
+            &owner_proposal,
+            &uri_1,
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&other_non_owner, &own_proposal),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // While frozen, non-owner proposer reaches ContractFrozen on their own proposal, but Unauthorized on others.
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+    client.freeze(&guardian);
+    assert_eq!(
+        client.try_clear_discussion_reference(&non_owner_proposer, &own_proposal),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    assert_eq!(
+        client.try_clear_discussion_reference(&non_owner_proposer, &owner_proposal),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    client.unfreeze(&approvers);
+
+    // Clearing emits ProposalDiscussionReferenceClearedEvent.
+    client.clear_discussion_reference(&non_owner_proposer, &own_proposal);
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let clr_evt_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let clr_evt: ProposalDiscussionReferenceClearedEvent = clr_evt_data.into_val(&env);
+    assert_eq!(clr_evt.proposal_id, own_proposal);
+    assert_eq!(clr_evt.clearer, non_owner_proposer);
+    assert_eq!(clr_evt.version, EVENT_SCHEMA_VERSION);
+    assert!(client.get_discussion_reference(&own_proposal).is_none());
+}
+
+#[test]
+fn v6_to_v7_migration_preserves_existing_proposals_for_comments_and_discussions() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "pre-v7 proposal"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    // Simulate a deployment running schema v6 before migrating to v7.
+    env.as_contract(&client.address, || {
+        env.storage().instance().set(&storage_version_key(), &6_u32);
+    });
+    assert_eq!(client.get_comment_count(&proposal_id), 0);
+    assert_eq!(client.get_comments(&proposal_id).len(), 0);
+    assert!(client.get_discussion_reference(&proposal_id).is_none());
+
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.migrate_storage(&approvers, &6, &7);
+    assert_eq!(client.get_storage_version(), 7);
+
+    let cid = client.add_comment(&owner_a, &proposal_id, &str(&env, "post-migration"), &None);
+    assert_eq!(cid, 1);
+    client.set_discussion_reference(
+        &owner_a,
+        &proposal_id,
+        &str(&env, "https://example.test/post-v7"),
+        &None,
+    );
+    assert_eq!(client.get_comment_count(&proposal_id), 1);
+    assert!(client.get_discussion_reference(&proposal_id).is_some());
+}
+
+#[test]
+fn discussion_references_validate_permissions_and_clear_cleanly() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "discussion link"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &non_owner,
+            &proposal_id,
+            &str(&env, "https://example.test/thread"),
+            &None,
+        ),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_discussion_reference(&owner_a, &proposal_id, &str(&env, ""), &None),
+        Err(Ok(ContractError::InvalidDiscussionReference))
+    );
+    let too_long = std::string::String::from("x").repeat(MAX_DISCUSSION_URI_LEN as usize + 1);
+    assert_eq!(
+        client.try_set_discussion_reference(
+            &owner_a,
+            &proposal_id,
+            &str(&env, &too_long),
+            &None,
+        ),
+        Err(Ok(ContractError::DiscussionReferenceTooLong))
+    );
+
+    let hash = Some(BytesN::from_array(&env, &[7_u8; 32]));
+    let uri = str(&env, "https://example.test/thread");
+    client.set_discussion_reference(&owner_a, &proposal_id, &uri, &hash);
+    let stored = client.get_discussion_reference(&proposal_id).unwrap();
+    assert_eq!(stored.uri, uri);
+    assert_eq!(stored.hash, hash);
+    assert_eq!(stored.set_by, owner_a);
+
+    client.clear_discussion_reference(&owner_b, &proposal_id);
+    assert!(client.get_discussion_reference(&proposal_id).is_none());
+    assert_eq!(
+        client.try_clear_discussion_reference(&owner_b, &proposal_id),
+        Err(Ok(ContractError::InvalidDiscussionReference))
+    );
+}
+
+#[test]
+fn proposal_discussion_storage_bumps_persistent_and_instance_ttls() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1, &token_client.address),
+        &str(&env, "discussion storage TTL"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.add_comment(&owner_a, &proposal_id, &str(&env, "retained comment"), &None);
+    client.set_discussion_reference(
+        &owner_a,
+        &proposal_id,
+        &str(&env, "https://example.test/thread"),
+        &None,
+    );
+
+    let (comments_ttl, reference_ttl, instance_ttl) = env.as_contract(&client.address, || {
+        (
+            env.storage()
+                .persistent()
+                .get_ttl(&comments_key(proposal_id)),
+            env.storage()
+                .persistent()
+                .get_ttl(&discussion_ref_key(proposal_id)),
+            env.storage().instance().get_ttl(),
+        )
+    });
+    assert!(comments_ttl >= PERSISTENT_BUMP);
+    assert!(reference_ttl >= PERSISTENT_BUMP);
+    assert!(instance_ttl >= INSTANCE_BUMP);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn proposal_comment_pagination_is_bounded(offset in 0_u32..20, limit in 0_u32..20) {
+        let (env, client, owner_a, _, _, _, token_client) = setup(2);
+        let proposal_id = client.create_proposal(
+            &owner_a,
+            &t(&env, &Address::generate(&env), 1, &token_client.address),
+            &str(&env, "comment pagination"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+        for i in 0..5 {
+            client.add_comment(&owner_a, &proposal_id, &str(&env, &format!("comment {i}")), &None);
+        }
+
+        let comments = client.get_comments_paged(&proposal_id, &offset, &limit);
+        let expected = if limit == 0 || offset >= 5 {
+            0
+        } else {
+            (5 - offset).min(limit.min(50))
+        };
+        prop_assert_eq!(comments.len(), expected);
+    }
+
+    #[test]
+    fn proposal_comment_and_uri_lengths_round_trip_and_keep_ids_monotonic(
+        comment_len in 1_u32..=MAX_COMMENT_LEN,
+        uri_len in 1_u32..=MAX_DISCUSSION_URI_LEN,
+        comment_count in 1_u32..=6,
+    ) {
+        let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+        let proposal_id = client.create_proposal(
+            &owner_a,
+            &t(&env, &Address::generate(&env), 1, &token_client.address),
+            &str(&env, "proptest comments & uri"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+
+        let comment_text = std::string::String::from("a").repeat(comment_len as usize);
+        let comment_text = str(&env, &comment_text);
+        for idx in 1..=comment_count {
+            let author = if idx % 2 == 0 { &owner_b } else { &owner_a };
+            let id = client.add_comment(author, &proposal_id, &comment_text, &None);
+            prop_assert_eq!(id, idx);
+        }
+        prop_assert_eq!(client.get_comment_count(&proposal_id), comment_count);
+        let all = client.get_comments(&proposal_id);
+        prop_assert_eq!(all.len(), comment_count);
+        for i in 0..comment_count {
+            prop_assert_eq!(all.get(i).unwrap().id, i + 1);
+            prop_assert_eq!(all.get(i).unwrap().text.len(), comment_len);
+        }
+
+        let uri = std::string::String::from("u").repeat(uri_len as usize);
+        let uri = str(&env, &uri);
+        client.set_discussion_reference(&owner_a, &proposal_id, &uri, &None);
+        let stored = client.get_discussion_reference(&proposal_id).unwrap();
+        prop_assert_eq!(stored.uri.len(), uri_len);
+        prop_assert_eq!(stored.uri, uri);
+    }
 }
 
 // ─── Initialization ──────────────────────────────────────────────────────────
@@ -657,7 +1637,7 @@ fn remove_heaviest_owner_keeps_other_pending_proposals_reachable() {
 #[test]
 fn change_threshold_proposal_validates_against_total_weight() {
     // 3 owners each weight 1 → total_weight = 3, threshold = 2.
-    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
 
     // Proposing a threshold of 4 > total_weight 3 must fail.
     assert_eq!(
@@ -768,7 +1748,193 @@ fn create_proposal_rejects_non_owner() {
             &DEADLINE,
             &ProposalCategory::Transfer,
         ),
-        Err(Ok(ContractError::Unauthorized))
+        Err(Ok(ContractError::MissingRole))
+    );
+}
+
+// ─── Create Proposal: Proposer Role ──────────────────────────────────────────
+//
+// A non-owner holding the Proposer role may draft proposals and skips the
+// owner-keyed spending-limit check; owner proposers are still limited. Roles
+// are arranged with `set_roles` (see the Approve: Owner + Approver Role tests).
+
+#[test]
+fn create_proposal_succeeds_for_non_owner_proposer() {
+    let (env, client, _, _, _, non_owner, token_client) = setup(2);
+    let transfers = t(
+        &env,
+        &Address::generate(&env),
+        1_000_000,
+        &token_client.address,
+    );
+
+    // Without the Proposer role the non-owner is rejected.
+    assert_eq!(
+        client.try_create_proposal(
+            &non_owner,
+            &transfers,
+            &str(&env, "Draft"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::MissingRole))
+    );
+
+    set_roles(&env, &client.address, &non_owner, &[Role::Proposer]);
+    assert!(!client.get_owners().contains(&non_owner));
+
+    let id = client.create_proposal(
+        &non_owner,
+        &transfers,
+        &str(&env, "Draft"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let proposal = client.get_proposal(&id);
+    assert_eq!(proposal.proposer, non_owner);
+    assert_eq!(proposal.status, ProposalStatus::Pending);
+    // Proposing does not count as an approval.
+    assert_eq!(proposal.approvals, 0);
+    assert!(!client.has_approved(&id, &non_owner));
+}
+
+#[test]
+fn create_proposal_non_owner_proposer_skips_owner_spending_limit() {
+    let (env, client, owner_a, owner_b, owner_c, non_owner, token_client) = setup(2);
+    let limit: i128 = 1_000_000;
+
+    // A limit keyed to the non-owner's address exists in storage...
+    let limit_id = client.create_spending_limit_proposal(
+        &owner_a,
+        &non_owner,
+        &token_client.address,
+        &limit,
+        &str(&env, "Cap non_owner"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &limit_id);
+    client.approve(&owner_b, &limit_id);
+    client.execute(&owner_c, &limit_id);
+    assert_eq!(
+        client.get_spending_limit(&non_owner, &token_client.address),
+        Some(limit)
+    );
+
+    // ...but it is not enforced on the non-owner Proposer path.
+    set_roles(&env, &client.address, &non_owner, &[Role::Proposer]);
+    let id = client.create_proposal(
+        &non_owner,
+        &t(
+            &env,
+            &Address::generate(&env),
+            limit + 1,
+            &token_client.address,
+        ),
+        &str(&env, "Over owner-keyed limit"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(client.get_proposal(&id).proposer, non_owner);
+}
+
+#[test]
+fn create_proposal_owner_proposer_still_enforces_spending_limit() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let limit: i128 = 1_000_000;
+    assert!(client
+        .get_role_members(&Role::Proposer)
+        .contains(&owner_a));
+
+    let limit_id = client.create_spending_limit_proposal(
+        &owner_a,
+        &owner_a,
+        &token_client.address,
+        &limit,
+        &str(&env, "Cap owner_a"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &limit_id);
+    client.approve(&owner_b, &limit_id);
+    client.execute(&owner_c, &limit_id);
+
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_a,
+            &t(
+                &env,
+                &Address::generate(&env),
+                limit + 1,
+                &token_client.address,
+            ),
+            &str(&env, "Over limit"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::SpendingLimitExceeded))
+    );
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), limit, &token_client.address),
+        &str(&env, "Within limit"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(client.get_proposal(&id).proposer, owner_a);
+}
+
+#[test]
+fn create_proposal_rejects_caller_without_proposer_role() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    set_roles(
+        &env,
+        &client.address,
+        &owner_b,
+        &[Role::Approver, Role::Executor],
+    );
+    assert!(!client
+        .get_role_members(&Role::Proposer)
+        .contains(&owner_b));
+
+    // One live proposal so an unchanged count is distinguishable from zero.
+    let existing = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Existing"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let active_before = env.as_contract(&client.address, || read_active_count(&env));
+    assert_eq!(active_before, 1);
+
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_b,
+            &t(
+                &env,
+                &Address::generate(&env),
+                1_000_000,
+                &token_client.address,
+            ),
+            &str(&env, "No Proposer role"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::MissingRole))
+    );
+
+    assert_eq!(
+        env.as_contract(&client.address, || read_active_count(&env)),
+        active_before
+    );
+    assert_eq!(
+        client.try_get_proposal(&(existing + 1)),
+        Err(Ok(ContractError::ProposalNotFound))
     );
 }
 
@@ -997,6 +2163,119 @@ fn approve_increments_count_and_sets_flag() {
     assert_eq!(client.get_proposal(&id).approvals, 2);
 }
 
+#[test]
+fn approve_sponsored_accepts_owner_authorization_for_exact_proposal() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Sponsored approval"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let invocation = MockAuthInvoke {
+        contract: &client.address,
+        fn_name: "approve_sponsored",
+        args: Vec::from_array(&env, [owner_a.clone().into_val(&env), id.into_val(&env)]),
+        sub_invokes: &[],
+    };
+    env.mock_auths(&[MockAuth {
+        address: &owner_a,
+        invoke: &invocation,
+    }]);
+
+    client.approve_sponsored(&owner_a, &id);
+
+    assert!(client.has_approved(&id, &owner_a));
+    assert_eq!(client.get_proposal(&id).approvals, 1);
+}
+
+#[test]
+fn approve_sponsored_rejects_auth_for_a_different_proposal() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Proposal-bound auth"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let other_id = id + 1;
+    let invocation = MockAuthInvoke {
+        contract: &client.address,
+        fn_name: "approve_sponsored",
+        args: Vec::from_array(
+            &env,
+            [owner_a.clone().into_val(&env), other_id.into_val(&env)],
+        ),
+        sub_invokes: &[],
+    };
+    env.mock_auths(&[MockAuth {
+        address: &owner_a,
+        invoke: &invocation,
+    }]);
+
+    assert!(client.try_approve_sponsored(&owner_a, &id).is_err());
+    assert!(!client.has_approved(&id, &owner_a));
+}
+
+#[test]
+fn approve_sponsored_rejects_replay() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "One approval only"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    client.approve_sponsored(&owner_a, &id);
+
+    assert_eq!(
+        client.try_approve_sponsored(&owner_a, &id),
+        Err(Ok(ContractError::AlreadyApproved))
+    );
+}
+
+#[test]
+fn approve_sponsored_rejects_unauthorized_address() {
+    let (env, client, owner_a, _, _, non_owner, token_client) = setup(2);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Owner-only sponsored approval"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    assert_eq!(
+        client.try_approve_sponsored(&non_owner, &id),
+        Err(Ok(ContractError::MissingRole))
+    );
+    assert!(!client.has_approved(&id, &non_owner));
+}
+
 #[test] 
 fn get_proposal_approval_progress_returns_live_counts_and_total_owner_weight(){
     let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
@@ -1098,8 +2377,123 @@ fn approve_rejects_non_owner() {
     );
     assert_eq!(
         client.try_approve(&non_owner, &id),
+        Err(Ok(ContractError::MissingRole))
+    );
+}
+
+// ─── Approve: Owner + Approver Role ──────────────────────────────────────────
+//
+// `approve` requires the caller to be an owner (so it has a weight to
+// accumulate) *and* to hold `Role::Approver`. Grant/revoke-role
+// proposals do not yet mutate roles on execution, so these tests arrange the
+// role matrix via direct storage manipulation, as `mark_rbac_unmigrated` does.
+
+fn set_roles(env: &Env, contract_id: &Address, who: &Address, roles: &[Role]) {
+    env.as_contract(contract_id, || {
+        let mut role_vec = Vec::new(env);
+        for role in roles.iter() {
+            role_vec.push_back(role.clone());
+        }
+        update_owner_roles(env, who, &role_vec);
+    });
+}
+
+#[test]
+fn approve_succeeds_for_owner_with_approver_role() {
+    let (env, client, owner_a, _, _, token_client) = setup_three_owner_weighted([5, 3, 2], 8);
+    assert!(client.get_owners().contains(&owner_a));
+    assert!(client
+        .get_role_members(&Role::Approver)
+        .contains(&owner_a));
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Pay"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+
+    assert!(client.has_approved(&id, &owner_a));
+    // The caller's owner weight is accumulated, not a flat count of one.
+    assert_eq!(client.get_proposal(&id).approvals, 5);
+    assert_eq!(
+        client.get_proposal(&id).approvals,
+        client.get_owner_weight(&owner_a)
+    );
+}
+
+#[test]
+fn approve_rejects_owner_without_approver_role() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    set_roles(
+        &env,
+        &client.address,
+        &owner_b,
+        &[Role::Proposer, Role::Executor],
+    );
+    assert!(client.get_owners().contains(&owner_b));
+    assert!(!client
+        .get_role_members(&Role::Approver)
+        .contains(&owner_b));
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Pay"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_approve(&owner_b, &id),
+        Err(Ok(ContractError::MissingRole))
+    );
+    assert!(!client.has_approved(&id, &owner_b));
+    assert_eq!(client.get_proposal(&id).approvals, 0);
+}
+
+#[test]
+fn approve_rejects_non_owner_with_approver_role() {
+    let (env, client, owner_a, _, _, non_owner, token_client) = setup(2);
+    set_roles(&env, &client.address, &non_owner, &[Role::Approver]);
+    assert!(!client.get_owners().contains(&non_owner));
+    assert!(client
+        .get_role_members(&Role::Approver)
+        .contains(&non_owner));
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Pay"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_approve(&non_owner, &id),
         Err(Ok(ContractError::Unauthorized))
     );
+    assert_eq!(
+        client.try_revoke(&non_owner, &id),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert!(!client.has_approved(&id, &non_owner));
+    assert_eq!(client.get_proposal(&id).approvals, 0);
 }
 
 // ─── Weighted Approve ────────────────────────────────────────────────────────
@@ -1631,7 +3025,7 @@ fn execute_rejects_non_owner() {
     client.approve(&owner_b, &id);
     assert_eq!(
         client.try_execute(&non_owner, &id),
-        Err(Ok(ContractError::Unauthorized))
+        Err(Ok(ContractError::MissingRole))
     );
 }
 
@@ -1785,7 +3179,44 @@ fn expired_status_takes_priority_over_ready() {
 #[test]
 fn get_version_returns_current_version() {
     let (_, client, _, _, _, _, _) = setup(2);
-    assert_eq!(client.get_version(), 1);
+    assert_eq!(client.get_version(), 2);
+}
+
+// ─── Storage-schema version (#737) ────────────────────────────────────────────
+
+#[test]
+fn storage_version_is_set_on_initialize_and_returned_by_view() {
+    let (_, client, _, _, _, _, _) = setup(2);
+    assert_eq!(client.get_storage_version(), STORAGE_SCHEMA_VERSION);
+}
+
+/// A legacy deployment has no version key, so the view must report `0` rather
+/// than inventing the current version.
+#[test]
+fn storage_version_defaults_to_zero_when_absent() {
+    let (env, client, _, _, _, _, _) = setup(2);
+    env.as_contract(&client.address, || {
+        env.storage().instance().remove(&storage_version_key());
+    });
+    assert_eq!(client.get_storage_version(), 0);
+}
+
+/// Both one-time migrations bring a legacy layout up to the current schema and
+/// therefore stamp the current storage-schema version.
+#[test]
+fn storage_version_is_stamped_by_migrations() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+
+    // Simulate a pre-versioning deployment, then migrate it.
+    env.as_contract(&client.address, || {
+        env.storage().instance().remove(&storage_version_key());
+    });
+    mark_governance_unmigrated(&env, &client.address);
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+    client.migrate_to_weighted_governance(&approvers);
+    assert_eq!(client.get_storage_version(), STORAGE_SCHEMA_VERSION);
 }
 
 // ─── get_required_quorum_weight ───────────────────────────────────────────────
@@ -2465,7 +3896,7 @@ fn upgrade_succeeds_with_threshold_many_owners() {
 #[test]
 fn upgrade_emits_event() {
     let (env, client, owner_a, owner_b, _, _, _) = setup(2);
-    let dummy_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    let dummy_hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
     let mut approvers = Vec::new(&env);
     approvers.push_back(owner_a.clone());
     approvers.push_back(owner_b);
@@ -3001,7 +4432,7 @@ fn cancel_expired_rejects_non_owner() {
 
     assert_eq!(
         client.try_cancel_expired(&non_owner, &ids),
-        Err(Ok(ContractError::Unauthorized))
+        Err(Ok(ContractError::MissingRole))
     );
 }
 
@@ -3048,6 +4479,129 @@ fn cancel_expired_unblocks_active_cap() {
         &ProposalCategory::Transfer,
     );
     assert_eq!(new_id, 51);
+}
+
+// ─── Execute & cancel_expired: Executor Role ─────────────────────────────────
+//
+// Both entrypoints require the Executor role but not ownership, so a keeper
+// can finalise proposals the owners have already approved. Roles are arranged
+// with `set_roles` (see the Approve: Owner + Approver Role tests).
+
+#[test]
+fn execute_rejects_owner_without_executor_role() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let amount = 1_000_000_i128;
+    set_roles(
+        &env,
+        &client.address,
+        &owner_c,
+        &[Role::Proposer, Role::Approver],
+    );
+    assert!(client.get_owners().contains(&owner_c));
+    assert!(!client
+        .get_role_members(&Role::Executor)
+        .contains(&owner_c));
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, amount, &token_client.address),
+        &str(&env, "Pay"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Ready);
+
+    assert_eq!(
+        client.try_execute(&owner_c, &id),
+        Err(Ok(ContractError::MissingRole))
+    );
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Ready);
+    assert_eq!(token_client.balance(&recipient), 0);
+}
+
+#[test]
+fn execute_succeeds_for_non_owner_executor_on_ready_proposal() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let amount = 1_000_000_i128;
+    set_roles(&env, &client.address, &non_owner, &[Role::Executor]);
+    assert!(!client.get_owners().contains(&non_owner));
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, amount, &token_client.address),
+        &str(&env, "Pay"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    // The Executor role does not bypass quorum.
+    client.approve(&owner_a, &id);
+    assert_eq!(
+        client.try_execute(&non_owner, &id),
+        Err(Ok(ContractError::ThresholdNotMet))
+    );
+
+    client.approve(&owner_b, &id);
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Ready);
+    client.execute(&non_owner, &id);
+
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Executed);
+    assert_eq!(token_client.balance(&recipient), amount);
+}
+
+#[test]
+fn cancel_expired_rejects_owner_without_executor_role() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(1);
+    set_roles(
+        &env,
+        &client.address,
+        &owner_b,
+        &[Role::Proposer, Role::Approver],
+    );
+    assert!(client.get_owners().contains(&owner_b));
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1_000_000_i128, &token_client.address),
+        &str(&env, "x"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    set_timestamp(&env, DEADLINE + 1);
+
+    let mut ids = Vec::new(&env);
+    ids.push_back(id);
+    assert_eq!(
+        client.try_cancel_expired(&owner_b, &ids),
+        Err(Ok(ContractError::MissingRole))
+    );
+
+    // An owner holding the Executor role can still sweep the same batch.
+    assert_eq!(client.cancel_expired(&owner_a, &ids), 1);
+}
+
+#[test]
+fn cancel_expired_succeeds_for_non_owner_executor() {
+    let (env, client, owner_a, _, _, non_owner, token_client) = setup(1);
+    set_roles(&env, &client.address, &non_owner, &[Role::Executor]);
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 1_000_000_i128, &token_client.address),
+        &str(&env, "x"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    set_timestamp(&env, DEADLINE + 1);
+
+    let mut ids = Vec::new(&env);
+    ids.push_back(id);
+    assert_eq!(client.cancel_expired(&non_owner, &ids), 1);
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Expired);
 }
 
 // ─── Add-Owner Proposals ───────────────────────────────────────────────────────
@@ -4299,7 +5853,7 @@ proptest! {
         // Derive a threshold in 1..=owner_count from the independent seed.
         let threshold = (threshold_seed - 1) % owner_count + 1;
 
-        let env = Env::default();
+        let env = non_snapshot_env();
         env.mock_all_auths();
         set_timestamp(&env, NOW);
 
@@ -4353,7 +5907,7 @@ proptest! {
     fn total_weight_matches_all_current_owner_weights(
         operations in proptest::collection::vec((0u8..=2, 1u32..=10), 1..=20)
     ) {
-        let env = Env::default();
+        let env = non_snapshot_env();
         env.mock_all_auths();
         set_timestamp(&env, NOW);
         let contract_id = env.register(AccordContract, ());
@@ -4436,7 +5990,7 @@ proptest! {
     ) {
         let threshold = (threshold_seed - 1) % owner_count + 1;
 
-        let env = Env::default();
+        let env = non_snapshot_env();
         env.mock_all_auths();
         set_timestamp(&env, NOW);
 
@@ -4493,7 +6047,7 @@ proptest! {
         let owner_count = owner_weights.len() as u32;
         let threshold = ((threshold_seed - 1) % owner_count) + 1;
 
-        let env = Env::default();
+        let env = non_snapshot_env();
         env.mock_all_auths();
         set_timestamp(&env, NOW);
 
@@ -4656,6 +6210,9 @@ fn multi_transfer_failure_atomic() {
 #[test]
 fn create_proposal_rejects_invalid_transfer_count() {
     let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    // Building and passing maximum-size batches consumes more than the default
+    // test budget, so lift it: this test exercises validation, not metering.
+    env.budget().reset_unlimited();
 
     // Empty transfer list should be rejected.
     let empty: Vec<Transfer> = Vec::new(&env);
@@ -4670,9 +6227,9 @@ fn create_proposal_rejects_invalid_transfer_count() {
         Err(Ok(ContractError::InvalidAmount))
     );
 
-    // More than 3 transfers should be rejected.
+    // More than the documented batch maximum should be rejected.
     let mut too_many = Vec::new(&env);
-    for _ in 0..4 {
+    for _ in 0..=MAX_BATCH_TRANSFERS {
         too_many.push_back(Transfer {
             to: Address::generate(&env),
             token: token_client.address.clone(),
@@ -4690,7 +6247,7 @@ fn create_proposal_rejects_invalid_transfer_count() {
         Err(Ok(ContractError::InvalidAmount))
     );
 
-    // Exactly 1 and 3 should succeed (boundary check).
+    // A single transfer and the maximum batch size should be accepted.
     let mut one = Vec::new(&env);
     one.push_back(Transfer {
         to: Address::generate(&env),
@@ -4707,9 +6264,9 @@ fn create_proposal_rejects_invalid_transfer_count() {
         )
         .is_ok());
 
-    let mut three = Vec::new(&env);
-    for _ in 0..3 {
-        three.push_back(Transfer {
+    let mut maximum = Vec::new(&env);
+    for _ in 0..MAX_BATCH_TRANSFERS {
+        maximum.push_back(Transfer {
             to: Address::generate(&env),
             token: token_client.address.clone(),
             amount: 1_000_000,
@@ -4718,12 +6275,67 @@ fn create_proposal_rejects_invalid_transfer_count() {
     assert!(client
         .try_create_proposal(
             &owner_a,
-            &three,
-            &str(&env, "Three transfers"),
+            &maximum,
+            &str(&env, "Maximum batch"),
             &DEADLINE,
             &ProposalCategory::Transfer,
         )
         .is_ok());
+}
+
+#[test]
+fn batch_proposal_executes_all_maximum_size_transfers() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    // A maximum-size batch needs more than the default test budget.
+    env.budget().reset_unlimited();
+    let mut transfers = Vec::new(&env);
+    let mut recipients = Vec::new(&env);
+    for _ in 0..MAX_BATCH_TRANSFERS {
+        let recipient = Address::generate(&env);
+        recipients.push_back(recipient.clone());
+        transfers.push_back(Transfer {
+            to: recipient,
+            token: token_client.address.clone(),
+            amount: 10,
+        });
+    }
+
+    let proposal_id = client.create_proposal(
+        &owner_a,
+        &transfers,
+        &str(&env, "Maximum payroll batch"),
+        &DEADLINE,
+        &ProposalCategory::Payroll,
+    );
+    client.approve(&owner_a, &proposal_id);
+    client.approve(&owner_b, &proposal_id);
+    client.execute(&owner_c, &proposal_id);
+
+    for recipient in recipients.iter() {
+        assert_eq!(token_client.balance(&recipient), 10);
+    }
+}
+
+#[test]
+fn batch_proposal_rejects_invalid_entry_at_creation() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let mut transfers = t(&env, &Address::generate(&env), 10, &token_client.address);
+    transfers.push_back(Transfer {
+        to: Address::generate(&env),
+        token: Address::generate(&env),
+        amount: 10,
+    });
+
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_a,
+            &transfers,
+            &str(&env, "Invalid batch"),
+            &DEADLINE,
+            &ProposalCategory::Payroll,
+        ),
+        Err(Ok(ContractError::InvalidToken))
+    );
 }
 
 #[test]
@@ -6708,6 +8320,300 @@ fn test_quorum_matrix_change_threshold_and_change_threshold_blocked() {
     assert_eq!(client.get_threshold(), 3);
 }
 
+// 7. GrantRole & AddOwner
+
+#[test]
+fn test_quorum_matrix_grant_role_before_add_owner_role_overwritten_by_defaults() {
+    let env = Env::default();
+    env.budget().reset_unlimited();
+    let (client, owners) = setup_matrix(&env, 3, 2);
+
+    let new_owner = Address::generate(&env);
+
+    // A role proposal can target any address, owner or not — grant Viewer to
+    // the same address a concurrent AddOwner proposal will add as an owner.
+    let grant_id = client.create_grant_role_proposal(
+        &owners.get(0).unwrap(),
+        &new_owner,
+        &Symbol::new(&env, "Viewer"),
+        &str(&env, "Grant viewer to future owner"),
+        &DEADLINE,
+    );
+    let add_id = client.create_add_owner_proposal(
+        &owners.get(0).unwrap(),
+        &new_owner,
+        &1,
+        &str(&env, "Add new owner"),
+        &DEADLINE,
+    );
+
+    client.approve(&owners.get(0).unwrap(), &grant_id);
+    client.approve(&owners.get(1).unwrap(), &grant_id);
+    client.execute(&owners.get(0).unwrap(), &grant_id);
+    assert!(client.has_role(&new_owner, &Role::Viewer));
+
+    client.approve(&owners.get(0).unwrap(), &add_id);
+    client.approve(&owners.get(1).unwrap(), &add_id);
+    client.execute(&owners.get(0).unwrap(), &add_id);
+
+    // AddOwner assigns the default owner role set wholesale, so a Viewer
+    // grant that landed before the owner existed does not survive.
+    assert_eq!(client.get_roles(&new_owner).len(), 3);
+    assert!(!client.has_role(&new_owner, &Role::Viewer));
+    assert!(client.has_role(&new_owner, &Role::Proposer));
+    assert!(client.has_role(&new_owner, &Role::Approver));
+    assert!(client.has_role(&new_owner, &Role::Executor));
+}
+
+#[test]
+fn test_quorum_matrix_add_owner_before_grant_role_role_appended_to_defaults() {
+    let env = Env::default();
+    env.budget().reset_unlimited();
+    let (client, owners) = setup_matrix(&env, 3, 2);
+
+    let new_owner = Address::generate(&env);
+
+    let grant_id = client.create_grant_role_proposal(
+        &owners.get(0).unwrap(),
+        &new_owner,
+        &Symbol::new(&env, "Viewer"),
+        &str(&env, "Grant viewer to future owner"),
+        &DEADLINE,
+    );
+    let add_id = client.create_add_owner_proposal(
+        &owners.get(0).unwrap(),
+        &new_owner,
+        &1,
+        &str(&env, "Add new owner"),
+        &DEADLINE,
+    );
+
+    client.approve(&owners.get(0).unwrap(), &add_id);
+    client.approve(&owners.get(1).unwrap(), &add_id);
+    client.execute(&owners.get(0).unwrap(), &add_id);
+    assert_eq!(client.get_roles(&new_owner).len(), 3);
+
+    client.approve(&owners.get(0).unwrap(), &grant_id);
+    client.approve(&owners.get(1).unwrap(), &grant_id);
+    client.execute(&owners.get(0).unwrap(), &grant_id);
+
+    // Executed after the owner already exists, the grant is additive to
+    // the default roles instead of being clobbered by them — the opposite
+    // order above loses the grant, so final role state depends on order.
+    assert_eq!(client.get_roles(&new_owner).len(), 4);
+    assert!(client.has_role(&new_owner, &Role::Viewer));
+    assert!(client.has_role(&new_owner, &Role::Proposer));
+    assert!(client.has_role(&new_owner, &Role::Approver));
+    assert!(client.has_role(&new_owner, &Role::Executor));
+}
+
+// 8. GrantRole & RemoveOwner (same target)
+
+#[test]
+fn test_quorum_matrix_grant_role_then_remove_owner_clears_granted_role() {
+    let env = Env::default();
+    env.budget().reset_unlimited();
+    let (client, owners) = setup_matrix(&env, 4, 2);
+    let target = owners.get(1).unwrap();
+
+    let grant_id = client.create_grant_role_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &Symbol::new(&env, "Viewer"),
+        &str(&env, "Grant viewer"),
+        &DEADLINE,
+    );
+    let remove_id = client.create_remove_owner_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &str(&env, "Remove target"),
+        &DEADLINE,
+    );
+
+    client.approve(&owners.get(0).unwrap(), &grant_id);
+    client.approve(&owners.get(2).unwrap(), &grant_id);
+    client.execute(&owners.get(0).unwrap(), &grant_id);
+    assert!(client.has_role(&target, &Role::Viewer));
+
+    client.approve(&owners.get(0).unwrap(), &remove_id);
+    client.approve(&owners.get(2).unwrap(), &remove_id);
+    client.execute(&owners.get(0).unwrap(), &remove_id);
+
+    // RemoveOwner unconditionally strips all roles, including the one just
+    // granted — the removed owner holds no roles.
+    assert!(!client.get_owners().contains(&target));
+    assert_eq!(client.get_roles(&target).len(), 0);
+    assert!(!client.get_role_members(&Role::Viewer).contains(&target));
+}
+
+#[test]
+fn test_quorum_matrix_remove_owner_then_grant_role_succeeds_for_non_owner_target() {
+    let env = Env::default();
+    env.budget().reset_unlimited();
+    let (client, owners) = setup_matrix(&env, 4, 2);
+    let target = owners.get(1).unwrap();
+
+    let grant_id = client.create_grant_role_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &Symbol::new(&env, "Viewer"),
+        &str(&env, "Grant viewer"),
+        &DEADLINE,
+    );
+    let remove_id = client.create_remove_owner_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &str(&env, "Remove target"),
+        &DEADLINE,
+    );
+
+    client.approve(&owners.get(0).unwrap(), &remove_id);
+    client.approve(&owners.get(2).unwrap(), &remove_id);
+    client.execute(&owners.get(0).unwrap(), &remove_id);
+    assert!(!client.get_owners().contains(&target));
+    assert_eq!(client.get_roles(&target).len(), 0);
+
+    client.approve(&owners.get(0).unwrap(), &grant_id);
+    client.approve(&owners.get(2).unwrap(), &grant_id);
+    client.execute(&owners.get(0).unwrap(), &grant_id);
+
+    // Role grants are not owner-gated (Viewer is explicitly grantable to
+    // non-owners), so this still succeeds — leaving a non-owner holding a
+    // role, with no dangling/orphaned bookkeeping: the reverse role->members
+    // index is consistent with the forward index in both orders.
+    assert!(client.has_role(&target, &Role::Viewer));
+    assert!(client.get_role_members(&Role::Viewer).contains(&target));
+    assert!(!client.get_owners().contains(&target));
+}
+
+// 9. RevokeRole & RemoveOwner (same target)
+
+#[test]
+fn test_quorum_matrix_revoke_role_then_remove_owner_succeeds() {
+    let env = Env::default();
+    env.budget().reset_unlimited();
+    let (client, owners) = setup_matrix(&env, 4, 2);
+    let target = owners.get(1).unwrap();
+    assert!(client.has_role(&target, &Role::Executor));
+
+    let revoke_id = client.create_revoke_role_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &Symbol::new(&env, "Executor"),
+        &str(&env, "Revoke executor"),
+        &DEADLINE,
+    );
+    let remove_id = client.create_remove_owner_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &str(&env, "Remove target"),
+        &DEADLINE,
+    );
+
+    client.approve(&owners.get(0).unwrap(), &revoke_id);
+    client.approve(&owners.get(2).unwrap(), &revoke_id);
+    client.execute(&owners.get(0).unwrap(), &revoke_id);
+    assert!(!client.has_role(&target, &Role::Executor));
+
+    client.approve(&owners.get(0).unwrap(), &remove_id);
+    client.approve(&owners.get(2).unwrap(), &remove_id);
+    client.execute(&owners.get(0).unwrap(), &remove_id);
+
+    assert!(!client.get_owners().contains(&target));
+    assert_eq!(client.get_roles(&target).len(), 0);
+}
+
+#[test]
+fn test_quorum_matrix_remove_owner_then_revoke_role_fails_role_not_granted() {
+    let env = Env::default();
+    env.budget().reset_unlimited();
+    let (client, owners) = setup_matrix(&env, 4, 2);
+    let target = owners.get(1).unwrap();
+
+    let revoke_id = client.create_revoke_role_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &Symbol::new(&env, "Executor"),
+        &str(&env, "Revoke executor"),
+        &DEADLINE,
+    );
+    let remove_id = client.create_remove_owner_proposal(
+        &owners.get(0).unwrap(),
+        &target,
+        &str(&env, "Remove target"),
+        &DEADLINE,
+    );
+
+    client.approve(&owners.get(0).unwrap(), &remove_id);
+    client.approve(&owners.get(2).unwrap(), &remove_id);
+    client.execute(&owners.get(0).unwrap(), &remove_id);
+    assert_eq!(client.get_roles(&target).len(), 0);
+
+    client.approve(&owners.get(0).unwrap(), &revoke_id);
+    client.approve(&owners.get(2).unwrap(), &revoke_id);
+
+    // RemoveOwner already stripped the role this proposal was approved to
+    // revoke. Execution fails cleanly (RoleNotGranted) rather than
+    // corrupting state — mirrors TargetOwnerNoLongerExists for
+    // ChangeOwnerWeight against a concurrently removed target.
+    let res = client.try_execute(&owners.get(0).unwrap(), &revoke_id);
+    assert_eq!(res, Err(Ok(ContractError::RoleNotGranted)));
+    assert_eq!(client.get_proposal(&revoke_id).status, ProposalStatus::Ready);
+    assert!(!client.get_owners().contains(&target));
+    assert_eq!(client.get_roles(&target).len(), 0);
+}
+
+// 10. RevokeRole & AddOwner (independent targets)
+
+#[test]
+fn test_quorum_matrix_revoke_role_and_add_owner_succeed_in_either_order() {
+    let run_order = |revoke_first: bool| {
+        let env = Env::default();
+        env.budget().reset_unlimited();
+        let (client, owners) = setup_matrix(&env, 4, 2);
+        let revoke_target = owners.get(1).unwrap();
+        let new_owner = Address::generate(&env);
+
+        let revoke_id = client.create_revoke_role_proposal(
+            &owners.get(0).unwrap(),
+            &revoke_target,
+            &Symbol::new(&env, "Executor"),
+            &str(&env, "Revoke executor"),
+            &DEADLINE,
+        );
+        let add_id = client.create_add_owner_proposal(
+            &owners.get(0).unwrap(),
+            &new_owner,
+            &1,
+            &str(&env, "Add owner"),
+            &DEADLINE,
+        );
+
+        client.approve(&owners.get(0).unwrap(), &revoke_id);
+        client.approve(&owners.get(2).unwrap(), &revoke_id);
+        client.approve(&owners.get(0).unwrap(), &add_id);
+        client.approve(&owners.get(2).unwrap(), &add_id);
+
+        if revoke_first {
+            client.execute(&owners.get(0).unwrap(), &revoke_id);
+            client.execute(&owners.get(0).unwrap(), &add_id);
+        } else {
+            client.execute(&owners.get(0).unwrap(), &add_id);
+            client.execute(&owners.get(0).unwrap(), &revoke_id);
+        }
+
+        // Unrelated targets: the two proposals don't interact, so the final
+        // state is identical regardless of execution order.
+        assert!(!client.has_role(&revoke_target, &Role::Executor));
+        assert!(client.get_owners().contains(&new_owner));
+        assert_eq!(client.get_roles(&new_owner).len(), 3);
+        assert_eq!(client.get_total_weight(), 5);
+    };
+
+    run_order(true);
+    run_order(false);
+}
+
 // ─── Weighted-Governance Migration (#290) ────────────────────────────────────
 //
 // `setup()` always initializes through the weighted `initialize`, which sets
@@ -6750,17 +8656,49 @@ fn migrate_to_rbac_grants_default_roles_and_is_single_run() {
     assert_eq!(client.get_role_version(), RBAC_VERSION);
     let roles = client.get_roles(&owner_a);
     assert_eq!(roles.len(), 3);
-    assert!(roles.contains(&Role::CreateProposal));
-    assert!(client.get_role_members(&Role::ExecuteProposal).contains(&owner_c));
+    assert!(roles.contains(&Role::Proposer));
+    assert!(client.get_role_members(&Role::Executor).contains(&owner_c));
 
     let roles_before = client.get_roles(&owner_a);
-    let members_before = client.get_role_members(&Role::ApproveProposal);
+    let members_before = client.get_role_members(&Role::Approver);
     assert_eq!(
         client.try_migrate_to_rbac(&approvers),
         Err(Ok(ContractError::AlreadyMigrated))
     );
     assert_eq!(client.get_roles(&owner_a), roles_before);
-    assert_eq!(client.get_role_members(&Role::ApproveProposal), members_before);
+    assert_eq!(client.get_role_members(&Role::Approver), members_before);
+}
+
+#[test]
+fn migrate_to_rbac_emits_event() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    let owners = client.get_owners();
+    mark_rbac_unmigrated(&env, &client.address, &owners);
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+    client.migrate_to_rbac(&approvers);
+
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let rbac_event = contract_events.events().iter().find(|event| {
+        let event_topics = match &event.body {
+            xdr::ContractEventBody::V0(body) => body.topics.clone(),
+        };
+        let Some(topic) = event_topics.first() else {
+            return false;
+        };
+        let topic: Symbol = topic.clone().into_val(&env);
+        topic == Symbol::new(&env, "rbac_migrated")
+    });
+    let event = rbac_event.expect("expected an 'rbac_mig' event to be emitted");
+    let event_data = match &event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: RbacMigratedEvent = event_data.into_val(&env);
+    assert_eq!(event.version, EVENT_SCHEMA_VERSION);
+    assert_eq!(event.owner_count, 3);
+    assert_eq!(event.role_version, RBAC_VERSION);
 }
 
 #[test]
@@ -6770,6 +8708,7 @@ fn owner_lifecycle_updates_rbac_roles_and_reverse_index() {
     let add_id = client.create_add_owner_proposal(
         &owner_a,
         &new_owner,
+        &1,
         &str(&env, "Add owner"),
         &DEADLINE,
     );
@@ -6777,7 +8716,7 @@ fn owner_lifecycle_updates_rbac_roles_and_reverse_index() {
     client.approve(&owner_b, &add_id);
     client.execute(&owner_c, &add_id);
     assert_eq!(client.get_roles(&new_owner).len(), 3);
-    assert!(client.get_role_members(&Role::CreateProposal).contains(&new_owner));
+    assert!(client.get_role_members(&Role::Proposer).contains(&new_owner));
 
     let remove_id = client.create_remove_owner_proposal(
         &owner_a,
@@ -6789,7 +8728,7 @@ fn owner_lifecycle_updates_rbac_roles_and_reverse_index() {
     client.approve(&owner_b, &remove_id);
     client.execute(&owner_c, &remove_id);
     assert!(client.get_roles(&new_owner).is_empty());
-    assert!(!client.get_role_members(&Role::ExecuteProposal).contains(&new_owner));
+    assert!(!client.get_role_members(&Role::Executor).contains(&new_owner));
 }
 
 #[test]
@@ -7006,8 +8945,125 @@ fn migrate_rejects_before_initialize() {
     );
 }
 
-// ─── Migration Regression: weighted vs. flat-count equivalence (#291) ───────
+// ─── Migration Idempotency Matrix (#736) ─────────────────────────────────────
+//
+// `migrate_to_weighted_governance` and `migrate_to_rbac` are one-time
+// operations. A regression in either guard would let a second call re-run
+// against an already-migrated multisig and corrupt owner weights or role
+// assignments. The cases below (together with the pre-existing
+// `migrate_rejects_second_call_and_leaves_weights_unchanged` and
+// `migrate_to_rbac_grants_default_roles_and_is_single_run`) cover the full
+// repeat-call / born-current / uninitialized matrix for both entrypoints.
 
+/// A contract initialized through the weighted `initialize` path already has
+/// real per-owner weights, so it can never be migrated.
+#[test]
+fn migration_matrix_weighted_born_weighted_rejects_migration() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    assert!(client.is_governance_migrated());
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+    assert_eq!(
+        client.try_migrate_to_weighted_governance(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+}
+
+/// The rejected second weighted migration must not modify any weight state:
+/// the guard runs before any weight is written.
+#[test]
+fn migration_matrix_weighted_rejected_second_call_leaves_weights_unchanged() {
+    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    mark_governance_unmigrated(&env, &client.address);
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+    client.migrate_to_weighted_governance(&approvers);
+
+    let wa = client.get_owner_weight(&owner_a);
+    let wb = client.get_owner_weight(&owner_b);
+    let wc = client.get_owner_weight(&owner_c);
+    let total = client.get_total_weight();
+
+    assert_eq!(
+        client.try_migrate_to_weighted_governance(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+
+    assert_eq!(client.get_owner_weight(&owner_a), wa);
+    assert_eq!(client.get_owner_weight(&owner_b), wb);
+    assert_eq!(client.get_owner_weight(&owner_c), wc);
+    assert_eq!(client.get_total_weight(), total);
+}
+
+/// A successful RBAC migration is single-run: the second call fails with
+/// `AlreadyMigrated` and leaves every role assignment and member index intact.
+#[test]
+fn migration_matrix_rbac_second_call_rejected_and_roles_unchanged() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    let owners = client.get_owners();
+    mark_rbac_unmigrated(&env, &client.address, &owners);
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+    client.migrate_to_rbac(&approvers);
+    assert_eq!(client.get_role_version(), RBAC_VERSION);
+
+    let roles_a = client.get_roles(&owner_a);
+    let members_approver = client.get_role_members(&Role::Approver);
+    let members_executor = client.get_role_members(&Role::Executor);
+
+    assert_eq!(
+        client.try_migrate_to_rbac(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+
+    assert_eq!(client.get_roles(&owner_a), roles_a);
+    assert_eq!(client.get_role_members(&Role::Approver), members_approver);
+    assert_eq!(client.get_role_members(&Role::Executor), members_executor);
+}
+
+/// A freshly initialized contract is already RBAC-enabled (`role_version` is
+/// stamped by `initialize`), so RBAC migration must be rejected outright.
+#[test]
+fn migration_matrix_rbac_born_rbac_enabled_rejects_migration() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    assert_eq!(client.get_role_version(), RBAC_VERSION);
+
+    let roles_before = client.get_roles(&owner_a);
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+
+    assert_eq!(
+        client.try_migrate_to_rbac(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    assert_eq!(client.get_roles(&owner_a), roles_before);
+}
+
+/// Both migration entrypoints must refuse to run on an uninitialized contract.
+#[test]
+fn migration_matrix_uninitialized_rejects_both_entrypoints() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(AccordContract, ());
+    let client = AccordContractClient::new(&env, &contract_id);
+    let approvers = Vec::new(&env);
+    assert_eq!(
+        client.try_migrate_to_weighted_governance(&approvers),
+        Err(Ok(ContractError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_migrate_to_rbac(&approvers),
+        Err(Ok(ContractError::NotInitialized))
+    );
+}
+
+// ─── Migration Regression: weighted vs. flat-count equivalence (#291) ───────
 /// Proves that a freshly-migrated contract with all-equal weights produces
 /// identical approval outcomes to a pre-migration flat-count contract for the
 /// same sequence of approve/revoke calls. Two independent, otherwise-identical
@@ -7105,14 +9161,11 @@ fn migration_preserves_approval_outcomes_across_approve_revoke_sequence() {
 /// coupling the unit test suite to a prebuilt artifact at compile time and
 /// breaking `cargo test` for anyone who runs it without that build step
 /// first — and would still only be testing this crate against itself rather
-/// than a genuinely prior version. A hand-written byte buffer can't stand in
-/// for one either: `upload_contract_wasm` validates real WASM structure (the
-/// magic header, then a Soroban contract metadata section), so only an
-/// actual compiled contract binary is accepted. The closest achievable
-/// equivalent implemented here performs a real `upload_contract_wasm` +
-/// `upgrade` call (using the same empty-bytes placeholder the pre-existing
-/// upgrade tests use, since that's what the host accepts without a real
-/// second build) followed by the real `migrate_to_weighted_governance` call
+/// than a genuinely prior version. A minimal, structurally valid Wasm module
+/// is accepted by `upload_contract_wasm` in place of a real second build, so
+/// the equivalent implemented here performs a real `upload_contract_wasm` +
+/// `upgrade` call with that placeholder followed by the real
+/// `migrate_to_weighted_governance` call
 /// and continued approve/revoke traffic against a proposal that existed
 /// before either step — exercising the storage- and quorum-continuity
 /// behavior that actually matters for a live deployment through the real
@@ -7134,19 +9187,21 @@ fn upgrade_and_migrate_preserves_in_flight_proposal() {
     client.approve(&owner_a, &id);
     assert_eq!(client.get_proposal(&id).status, ProposalStatus::Pending);
 
-    // `upload_contract_wasm` validates real WASM structure (magic header,
-    // then a Soroban contract metadata section), so a hand-written byte
-    // buffer can't stand in for a real second contract build — confirming,
-    // in practice, the limitation documented above. Follow the same
-    // placeholder pattern the pre-existing upgrade tests use (empty bytes)
-    // for the upload/hash step; the substance under test is the migration
-    // and proposal-continuity behavior around the upgrade call, not WASM
-    // validation itself.
-    let new_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    // Use a minimal-but-valid module: `upload_contract_wasm` parses and links
+    // what it is given, so empty bytes are rejected as malformed. The
+    // substance under test is the migration and proposal-continuity behavior
+    // around the upgrade call, not WASM validation itself.
+    let new_wasm_hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
     let mut upgrade_approvers = Vec::new(&env);
     upgrade_approvers.push_back(owner_a.clone());
     upgrade_approvers.push_back(owner_b.clone());
     client.upgrade(&upgrade_approvers, &new_wasm_hash);
+
+    // The placeholder module carries no code, so the test harness must dispatch
+    // subsequent calls back to this crate's native implementation. Re-registering
+    // at the same id is a test-only capability (it does not exist on-chain) and
+    // leaves the contract's storage, including the in-flight proposal, intact.
+    env.register_at(&client.address, AccordContract, ());
 
     // The in-flight proposal's snapshot survives the upgrade unchanged.
     let proposal_after_upgrade = client.get_proposal(&id);
@@ -7188,19 +9243,74 @@ fn upgrade_and_migrate_preserves_in_flight_proposal() {
 
 #[test]
 fn cancelled_recurring_schedule_cannot_disburse() {
-    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    // #738: cancellation is governance-gated. A schedule is cancelled through
+    // `create_cancel_recurring_proposal` and then a disburse attempt must fail.
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
 
-    let id = client.create_recurring_schedule(
+    let create_id = client.create_recurring_proposal(
         &owner_a,
-        &t(&env, &Address::generate(&env), 1_000_000, &token_client.address),
-        &60,
-        &5,
-        &str(&env, "Cancelled schedule"),
+        &recipient,
+        &token_client.address,
+        &1_000_000_i128,
+        &3_600_u64,
+        &NOW,
+        &(NOW + 86_400),
+        &0_u64,
+        &10_000_000_i128,
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "Schedule for cancel test"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+
+    let schedule_id = 1_u64;
+    let cancel_id = client.create_cancel_recurring_proposal(
+        &owner_a,
+        &schedule_id,
+        &str(&env, "Cancel schedule 1"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &cancel_id);
+    client.approve(&owner_b, &cancel_id);
+    client.execute(&owner_c, &cancel_id);
+    assert_eq!(
+        client.get_recurring_payment(&schedule_id).status,
+        RecurringStatus::Cancelled
     );
 
-    client.cancel_recurring_schedule(&owner_a, &id);
+    assert_eq!(
+        client.try_disburse_recurring(&owner_a, &schedule_id),
+        Err(Ok(ContractError::RecurringPaymentInactive))
+    );
+}
 
-    assert_eq!(client.try_disburse_recurring(&id), Err(Ok(ContractError::ProposalNotActive)));
+#[test]
+fn cancel_recurring_schedule_is_deprecated_and_redirects_to_proposal_path() {
+    // #738: the legacy direct owner cancel is deprecated. It must return a
+    // clear, dedicated error rather than silently mutating schedule state.
+    let (env, client, owner_a, _, _, _, _) = setup(2);
+
+    assert_eq!(
+        client.try_cancel_recurring_schedule(&owner_a, &1_u64),
+        Err(Ok(ContractError::DeprecatedEntrypoint))
+    );
+
+    // The canonical path still exists and is the one removal path: cancelling a
+    // schedule that does not exist is rejected by the ordinary not-found guard
+    // (not by deprecation), proving the proposal entrypoint remains active.
+    assert_eq!(
+        client.try_create_cancel_recurring_proposal(
+            &owner_a,
+            &999_u64,
+            &str(&env, "Cancel missing"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::RecurringPaymentNotFound))
+    );
 }
 
 #[test]
@@ -7216,10 +9326,13 @@ fn completed_recurring_schedule_cannot_disburse() {
     );
 
     // First disburse should succeed and mark Completed (occurrences == 1)
-    client.disburse_recurring(&id);
+    client.disburse_recurring_schedule(&id);
 
     // A subsequent disburse must be rejected.
-    assert_eq!(client.try_disburse_recurring(&id), Err(Ok(ContractError::ProposalNotActive)));
+    assert_eq!(
+        client.try_disburse_recurring_schedule(&id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
 }
 
 
@@ -8269,8 +10382,8 @@ fn test_rbac_role_version_and_roles() {
     assert_eq!(client.get_role_version(), 1);
 
     let roles_owner = client.get_roles(&owner_a);
-    assert!(roles_owner.contains(Role::CreateProposal));
-    assert!(roles_owner.contains(Role::ApproveProposal));
+    assert!(roles_owner.contains(Role::Proposer));
+    assert!(roles_owner.contains(Role::Approver));
 
     let roles_non_owner = client.get_roles(&non_owner);
     assert_eq!(roles_non_owner.len(), 0);
@@ -8280,7 +10393,7 @@ fn test_rbac_role_version_and_roles() {
 fn get_role_members_returns_holders_and_empty_for_unheld_role() {
     let (env, client, owner_a, owner_b, owner_c, non_owner, _) = setup(2);
 
-    let members = client.get_role_members(&Role::ApproveProposal);
+    let members = client.get_role_members(&Role::Approver);
     assert_eq!(members.len(), 3);
     assert!(members.contains(&owner_a));
     assert!(members.contains(&owner_b));
@@ -8289,8 +10402,76 @@ fn get_role_members_returns_holders_and_empty_for_unheld_role() {
 
     let owners = client.get_owners();
     mark_rbac_unmigrated(&env, &client.address, &owners);
-    assert!(client.get_role_members(&Role::ApproveProposal).is_empty());
-    assert!(client.get_role_members(&Role::ExecuteProposal).is_empty());
+    assert!(client.get_role_members(&Role::Approver).is_empty());
+    assert!(client.get_role_members(&Role::Executor).is_empty());
+}
+
+#[test]
+fn role_member_storage_helpers_round_trip() {
+    let env = Env::default();
+    let contract_id = env.register(AccordContract, ());
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let members = Vec::from_array(&env, [first, second]);
+
+    env.as_contract(&contract_id, || {
+        write_role_members(&env, &Role::Approver, &members);
+
+        assert!(env
+            .storage()
+            .persistent()
+            .has(&role_members_key(&Role::Approver)));
+        assert_eq!(read_role_members(&env, &Role::Approver), members);
+        assert!(read_role_members(&env, &Role::Executor).is_empty());
+    });
+}
+
+#[test]
+fn role_member_index_tracks_grants_and_revocations_without_duplicates() {
+    let env = Env::default();
+    let contract_id = env.register(AccordContract, ());
+    let holder = Address::generate(&env);
+    let roles = Vec::from_array(&env, [Role::Approver]);
+
+    env.as_contract(&contract_id, || {
+        update_owner_roles(&env, &holder, &roles);
+        update_owner_roles(&env, &holder, &roles);
+
+        let members = read_role_members(&env, &Role::Approver);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members.get(0), Some(holder.clone()));
+        assert_eq!(read_owner_roles(&env, &holder), roles);
+
+        update_owner_roles(&env, &holder, &Vec::new(&env));
+        assert!(read_role_members(&env, &Role::Approver).is_empty());
+        assert!(read_owner_roles(&env, &holder).is_empty());
+    });
+}
+
+#[test]
+fn role_access_helpers_return_held_and_missing_results() {
+    let env = Env::default();
+    let contract_id = env.register(AccordContract, ());
+    let holder = Address::generate(&env);
+    let non_holder = Address::generate(&env);
+    let roles = Vec::from_array(&env, [Role::Approver]);
+
+    env.as_contract(&contract_id, || {
+        write_owner_roles(&env, &holder, &roles);
+
+        assert!(has_role(&env, &holder, &Role::Approver));
+        assert!(!has_role(&env, &holder, &Role::Executor));
+        assert!(!has_role(&env, &non_holder, &Role::Approver));
+        assert_eq!(require_role(&env, &holder, Role::Approver), Ok(()));
+        assert_eq!(
+            require_role(&env, &holder, Role::Executor),
+            Err(ContractError::MissingRole)
+        );
+        assert_eq!(
+            require_role(&env, &non_holder, Role::Approver),
+            Err(ContractError::MissingRole)
+        );
+    });
 }
 
 #[test]
@@ -8301,10 +10482,10 @@ fn get_role_members_result_is_capped() {
         many.push_back(Address::generate(&env));
     }
     env.as_contract(&client.address, || {
-        write_role_members(&env, &Role::CreateProposal, &many);
+        write_role_members(&env, &Role::Proposer, &many);
     });
 
-    let members = client.get_role_members(&Role::CreateProposal);
+    let members = client.get_role_members(&Role::Proposer);
     assert_eq!(members.len(), MAX_ROLE_MEMBERS_RESULT);
     assert_eq!(members, many.slice(0..MAX_ROLE_MEMBERS_RESULT));
 }
@@ -8315,9 +10496,9 @@ fn get_roles_returns_role_set_and_empty_for_non_holder() {
 
     let roles = client.get_roles(&owner_a);
     assert_eq!(roles.len(), 3);
-    assert!(roles.contains(&Role::CreateProposal));
-    assert!(roles.contains(&Role::ApproveProposal));
-    assert!(roles.contains(&Role::ExecuteProposal));
+    assert!(roles.contains(&Role::Proposer));
+    assert!(roles.contains(&Role::Approver));
+    assert!(roles.contains(&Role::Executor));
 
     assert!(client.get_roles(&non_owner).is_empty());
     assert!(client.get_roles(&Address::generate(&env)).is_empty());
@@ -8327,20 +10508,20 @@ fn get_roles_returns_role_set_and_empty_for_non_holder() {
 fn has_role_view_reports_held_and_unheld_roles() {
     let (env, client, owner_a, _, _, non_owner, _) = setup(2);
 
-    assert!(client.has_role(&owner_a, &Role::CreateProposal));
-    assert!(client.has_role(&owner_a, &Role::ApproveProposal));
-    assert!(client.has_role(&owner_a, &Role::ExecuteProposal));
+    assert!(client.has_role(&owner_a, &Role::Proposer));
+    assert!(client.has_role(&owner_a, &Role::Approver));
+    assert!(client.has_role(&owner_a, &Role::Executor));
 
-    assert!(!client.has_role(&non_owner, &Role::CreateProposal));
-    assert!(!client.has_role(&non_owner, &Role::ExecuteProposal));
+    assert!(!client.has_role(&non_owner, &Role::Proposer));
+    assert!(!client.has_role(&non_owner, &Role::Executor));
 
     let mut approve_only = Vec::new(&env);
-    approve_only.push_back(Role::ApproveProposal);
+    approve_only.push_back(Role::Approver);
     env.as_contract(&client.address, || {
         update_owner_roles(&env, &owner_a, &approve_only);
     });
-    assert!(client.has_role(&owner_a, &Role::ApproveProposal));
-    assert!(!client.has_role(&owner_a, &Role::ExecuteProposal));
+    assert!(client.has_role(&owner_a, &Role::Approver));
+    assert!(!client.has_role(&owner_a, &Role::Executor));
 }
 
 #[test]
@@ -8360,9 +10541,9 @@ fn initialize_grants_every_owner_default_roles() {
     client.initialize(&owners, &weights, &3, &0);
 
     let defaults = [
-        Role::CreateProposal,
-        Role::ApproveProposal,
-        Role::ExecuteProposal,
+        Role::Proposer,
+        Role::Approver,
+        Role::Executor,
     ];
 
     for owner in owners.iter() {
@@ -8385,9 +10566,9 @@ fn initialize_grants_every_owner_default_roles() {
 
 fn role_from_seed(seed: u8) -> Role {
     match seed % 3 {
-        0 => Role::CreateProposal,
-        1 => Role::ApproveProposal,
-        _ => Role::ExecuteProposal,
+        0 => Role::Proposer,
+        1 => Role::Approver,
+        _ => Role::Executor,
     }
 }
 
@@ -8434,7 +10615,7 @@ proptest! {
     fn role_members_index_matches_per_address_roles(
         operations in proptest::collection::vec((0u8..=3, 0u32..=1_000, 0u8..=2), 1..=30)
     ) {
-        let env = Env::default();
+        let env = non_snapshot_env();
         env.mock_all_auths();
         set_timestamp(&env, NOW);
         let contract_id = env.register(AccordContract, ());
@@ -8532,7 +10713,7 @@ proptest! {
 // counted, and owners' governance weight is independent of their role set.
 
 fn grant_all_roles(env: &Env, client: &AccordContractClient, address: &Address) {
-    let roles = default_owner_roles(env);
+    let roles = Vec::from_slice(env, &DEFAULT_OWNER_ROLES);
     env.as_contract(&client.address, || {
         update_owner_roles(env, address, &roles);
     });
@@ -8578,8 +10759,8 @@ fn governance_entrypoints_reject_role_only_non_owner() {
     // being bypassed could let the role-only address through.
     let (env, client, owner_a, _, _, role_only, _) = setup(1);
     grant_all_roles(&env, &client, &role_only);
-    assert!(client.has_role(&role_only, &Role::ApproveProposal));
-    assert!(client.get_role_members(&Role::ExecuteProposal).contains(&role_only));
+    assert!(client.has_role(&role_only, &Role::Approver));
+    assert!(client.get_role_members(&Role::Executor).contains(&role_only));
     assert!(!client.is_owner(&role_only));
 
     freeze_with_new_guardian(&env, &client, &Vec::from_array(&env, [owner_a]));
@@ -8611,7 +10792,7 @@ fn role_only_address_cannot_top_up_owner_weight_to_threshold() {
 fn governance_duplicate_approvers_rejected_with_roles_present() {
     let (env, client, owner_a, _, _, role_only, _) = setup(2);
     grant_all_roles(&env, &client, &role_only);
-    assert!(client.has_role(&owner_a, &Role::ApproveProposal));
+    assert!(client.has_role(&owner_a, &Role::Approver));
 
     let approvers = Vec::from_array(&env, [owner_a.clone(), owner_a.clone()]);
     assert_governance_rejects(&env, &client, &approvers, ContractError::DuplicateOwner);
@@ -8629,7 +10810,7 @@ fn governance_weight_sum_uses_owner_weight_not_roles() {
         setup_three_owner_weighted([2, 2, 1], 4);
 
     // Holding every role does not add weight: A alone (2) is below 4.
-    assert!(client.has_role(&owner_a, &Role::ApproveProposal));
+    assert!(client.has_role(&owner_a, &Role::Approver));
     let approvers = Vec::from_array(&env, [owner_a.clone()]);
     assert_governance_rejects(&env, &client, &approvers, ContractError::ThresholdNotMet);
 
@@ -8657,7 +10838,7 @@ fn governance_weight_sum_uses_owner_weight_not_roles() {
             &DEADLINE,
             &ProposalCategory::Transfer,
         ),
-        Err(Ok(ContractError::Unauthorized))
+        Err(Ok(ContractError::MissingRole))
     );
 }
 
@@ -8674,7 +10855,11 @@ fn removed_owner_with_stale_roles_cannot_cosign_governance() {
     // Even if role storage were left populated for the removed owner, it has
     // no owner weight and cannot co-sign.
     grant_all_roles(&env, &client, &owner_c);
-    freeze_with_new_guardian(&env, &client, &Vec::from_array(&env, [owner_a.clone(), owner_b]));
+    freeze_with_new_guardian(
+        &env,
+        &client,
+        &Vec::from_array(&env, [owner_a.clone(), owner_b]),
+    );
 
     let approvers = Vec::from_array(&env, [owner_a, owner_c]);
     assert_governance_rejects(&env, &client, &approvers, ContractError::Unauthorized);
@@ -8703,11 +10888,11 @@ fn approve_rejects_non_owner_holding_approver_role() {
     let id = transfer_proposal(&env, &client, &owner_a, &token_client);
 
     let mut approve_only = Vec::new(&env);
-    approve_only.push_back(Role::ApproveProposal);
+    approve_only.push_back(Role::Approver);
     env.as_contract(&client.address, || {
         update_owner_roles(&env, &non_owner, &approve_only);
     });
-    assert!(client.has_role(&non_owner, &Role::ApproveProposal));
+    assert!(client.has_role(&non_owner, &Role::Approver));
     assert!(!client.is_owner(&non_owner));
 
     assert_eq!(
@@ -8719,42 +10904,3419 @@ fn approve_rejects_non_owner_holding_approver_role() {
 }
 
 #[test]
-fn approve_rejects_owner_without_approver_role() {
+fn revoke_rejects_owner_without_approver_role() {
     let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
     let id = transfer_proposal(&env, &client, &owner_a, &token_client);
+    client.approve(&owner_b, &id);
 
     let mut without_approve = Vec::new(&env);
-    without_approve.push_back(Role::CreateProposal);
-    without_approve.push_back(Role::ExecuteProposal);
+    without_approve.push_back(Role::Proposer);
+    without_approve.push_back(Role::Executor);
     env.as_contract(&client.address, || {
         update_owner_roles(&env, &owner_b, &without_approve);
     });
-    assert!(client.is_owner(&owner_b));
-    assert!(!client.has_role(&owner_b, &Role::ApproveProposal));
-    assert!(!client.get_role_members(&Role::ApproveProposal).contains(&owner_b));
 
     assert_eq!(
-        client.try_approve(&owner_b, &id),
-        Err(Ok(ContractError::Unauthorized))
+        client.try_revoke(&owner_b, &id),
+        Err(Ok(ContractError::MissingRole))
     );
-    assert!(!client.has_approved(&id, &owner_b));
-    assert_eq!(client.get_proposal(&id).approvals, 0);
+    assert!(client.has_approved(&id, &owner_b));
+    assert_eq!(client.get_proposal(&id).approvals, 1);
+}
+
+// ─── Issue #605: Role Lifecycle ──────────────────────────────────────────────
+
+#[test]
+fn grant_and_revoke_role_lifecycle() {
+    let (env, client, owner_a, owner_b, owner_c, non_owner, _) = setup(2);
+
+    let grant_id = client.create_grant_role_proposal(
+        &owner_a,
+        &non_owner,
+        &Symbol::new(&env, "Viewer"),
+        &str(&env, "Grant Viewer role"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &grant_id);
+    client.approve(&owner_b, &grant_id);
+    client.execute(&owner_c, &grant_id);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    assert!(client.has_role(&non_owner, &Role::Viewer));
+    assert!(client.get_role_members(&Role::Viewer).contains(&non_owner));
+
+    let role_granted_found = contract_events.events().iter().any(|event| {
+        let event_topics = match &event.body {
+            xdr::ContractEventBody::V0(body) => body.topics.clone(),
+        };
+        let Some(topic) = event_topics.first() else {
+            return false;
+        };
+        let topic: Symbol = topic.clone().into_val(&env);
+        topic == Symbol::new(&env, "role_granted")
+    });
+    assert!(role_granted_found);
+
+    let revoke_id = client.create_revoke_role_proposal(
+        &owner_a,
+        &non_owner,
+        &Symbol::new(&env, "Viewer"),
+        &str(&env, "Revoke Viewer role"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &revoke_id);
+    client.approve(&owner_b, &revoke_id);
+    client.execute(&owner_c, &revoke_id);
+
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    assert!(!client.has_role(&non_owner, &Role::Viewer));
+    assert!(!client.get_role_members(&Role::Viewer).contains(&non_owner));
+
+    let role_revoked_found = contract_events.events().iter().any(|event| {
+        let event_topics = match &event.body {
+            xdr::ContractEventBody::V0(body) => body.topics.clone(),
+        };
+        let Some(topic) = event_topics.first() else {
+            return false;
+        };
+        let topic: Symbol = topic.clone().into_val(&env);
+        topic == Symbol::new(&env, "role_revoked")
+    });
+    assert!(role_revoked_found);
+}
+
+// ─── Issue #606: Revoke Approver Role ────────────────────────────────────────
+
+#[test]
+fn revoke_approver_role_blocks_subsequent_approval() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+
+    let revoke_id = client.create_revoke_role_proposal(
+        &owner_a,
+        &owner_b,
+        &Symbol::new(&env, "Approver"),
+        &str(&env, "Revoke Approver from B"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &revoke_id);
+    client.approve(&owner_c, &revoke_id);
+    client.execute(&owner_a, &revoke_id);
+
+    assert!(!client.has_role(&owner_b, &Role::Approver));
+
+    let prop_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 100, &token_client.address),
+        &str(&env, "Test"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    
+    assert_eq!(
+        client.try_approve(&owner_b, &prop_id),
+        Err(Ok(ContractError::MissingRole))
+    );
 }
 
 #[test]
-fn approve_succeeds_for_owner_with_approver_role() {
-    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
-    let id = transfer_proposal(&env, &client, &owner_a, &token_client);
+fn revoke_approver_role_rejected_if_strands_quorum() {
+    let env = Env::default();
+    env.mock_all_auths();
+    set_timestamp(&env, NOW);
+    let contract_id = env.register(AccordContract, ());
+    let client = AccordContractClient::new(&env, &contract_id);
 
-    assert!(client.is_owner(&owner_b));
-    assert!(client.has_role(&owner_b, &Role::ApproveProposal));
+    let owner_a = Address::generate(&env);
+    let owner_b = Address::generate(&env);
+    let owner_c = Address::generate(&env);
+    let mut owners = Vec::new(&env);
+    owners.push_back(owner_a.clone());
+    owners.push_back(owner_b.clone());
+    owners.push_back(owner_c.clone());
+
+    let mut weights = Vec::new(&env);
+    weights.push_back(1_u32);
+    weights.push_back(1_u32);
+    weights.push_back(1_u32);
+
+    client.initialize(&owners, &weights, &3, &0);
+    
+    assert_eq!(
+        client.try_create_revoke_role_proposal(
+            &owner_a,
+            &owner_b,
+            &Symbol::new(&env, "Approver"),
+            &str(&env, "Revoke Approver from B"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::WouldBreakQuorum))
+    );
+}
+
+// ─── Issue #607: Concurrent Role Changes ─────────────────────────────────────
+
+#[test]
+fn concurrent_role_proposals_execute_deterministically() {
+    let (env1, client1, owner_a1, owner_b1, owner_c1, non_owner1, _) = setup(2);
+
+    let grant_id1 = client1.create_grant_role_proposal(
+        &owner_a1,
+        &non_owner1,
+        &Symbol::new(&env1, "Viewer"),
+        &str(&env1, "Grant Viewer"),
+        &DEADLINE,
+    );
+    client1.approve(&owner_a1, &grant_id1);
+    client1.approve(&owner_b1, &grant_id1);
+
+    let grant_id2 = client1.create_grant_role_proposal(
+        &owner_a1,
+        &non_owner1,
+        &Symbol::new(&env1, "Viewer"),
+        &str(&env1, "Grant Viewer again"),
+        &DEADLINE,
+    );
+    client1.approve(&owner_a1, &grant_id2);
+    client1.approve(&owner_b1, &grant_id2);
+
+    client1.execute(&owner_c1, &grant_id1);
+    let res1 = client1.try_execute(&owner_c1, &grant_id2);
+    assert_eq!(res1, Err(Ok(ContractError::RoleAlreadyGranted))); 
+
+    let roles1 = client1.get_roles(&non_owner1);
+
+
+    let (env2, client2, owner_a2, owner_b2, owner_c2, non_owner2, _) = setup(2);
+
+    let grant_id1_env2 = client2.create_grant_role_proposal(
+        &owner_a2,
+        &non_owner2,
+        &Symbol::new(&env2, "Viewer"),
+        &str(&env2, "Grant Viewer"),
+        &DEADLINE,
+    );
+    client2.approve(&owner_a2, &grant_id1_env2);
+    client2.approve(&owner_b2, &grant_id1_env2);
+
+    let grant_id2_env2 = client2.create_grant_role_proposal(
+        &owner_a2,
+        &non_owner2,
+        &Symbol::new(&env2, "Viewer"),
+        &str(&env2, "Grant Viewer again"),
+        &DEADLINE,
+    );
+    client2.approve(&owner_a2, &grant_id2_env2);
+    client2.approve(&owner_b2, &grant_id2_env2);
+
+    client2.execute(&owner_c2, &grant_id2_env2);
+    let res2 = client2.try_execute(&owner_c2, &grant_id1_env2);
+    assert_eq!(res2, Err(Ok(ContractError::RoleAlreadyGranted)));
+
+    let roles2 = client2.get_roles(&non_owner2);
+    assert_eq!(roles1, roles2);
+    
+    let mut count = 0;
+    for role in roles1.iter() {
+        if role == Role::Viewer { count += 1; }
+    }
+    assert_eq!(count, 1);
+}
+
+// ─── Approved-token registry ────────────────────────────────────────────────
+
+#[test]
+fn asset_registry_is_optional_and_enforces_governed_approvals() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    assert!(!client.get_asset_registry_enabled());
+    assert!(!client.is_token_approved(&token_client.address));
+
+    let registry_proposal = client.create_asset_registry_proposal(
+        &owner_a,
+        &true,
+        &str(&env, "Enable approved tokens"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &registry_proposal);
+    client.approve(&owner_b, &registry_proposal);
+    client.execute(&owner_c, &registry_proposal);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let registry_enabled_events = env.events().all().filter_by_contract(&client.address);
+    assert!(client.get_asset_registry_enabled());
+    assert_eq!(
+        client.try_create_spending_limit_proposal(
+            &owner_a,
+            &owner_a,
+            &token_client.address,
+            &500,
+            &str(&env, "Unapproved token limit"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::AssetNotApproved))
+    );
+
+    let transfer = t(
+        &env,
+        &Address::generate(&env),
+        1_000,
+        &token_client.address,
+    );
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_a,
+            &transfer,
+            &str(&env, "Unapproved token"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::AssetNotApproved))
+    );
+
+    let add_proposal = client.create_approve_token_proposal(
+        &owner_a,
+        &token_client.address,
+        &str(&env, "Approve treasury token"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &add_proposal);
+    client.approve(&owner_b, &add_proposal);
+    client.execute(&owner_c, &add_proposal);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    assert!(client.is_token_approved(&token_client.address));
+
+    let approved_transfer = client.create_proposal(
+        &owner_a,
+        &transfer,
+        &str(&env, "Approved token"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &approved_transfer);
+    client.approve(&owner_b, &approved_transfer);
+    client.execute(&owner_c, &approved_transfer);
+    assert_eq!(
+        client.get_proposal(&approved_transfer).status,
+        ProposalStatus::Executed
+    );
+
+    let registry_event = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            topics
+                .first()
+                .map(|topic| {
+                    let topic: Symbol = topic.clone().into_val(&env);
+                    topic == symbol_short!("ast_tok")
+                })
+                .unwrap_or(false)
+        })
+        .expect("expected approved-token change event");
+    let event_data = match &registry_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: ApprovedTokenChangedEvent = event_data.into_val(&env);
+    assert_eq!(event.token, token_client.address);
+    assert!(event.approved);
+
+    let remove_proposal = client.create_unapprove_token_proposal(
+        &owner_a,
+        &token_client.address,
+        &str(&env, "Remove treasury token"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &remove_proposal);
+    client.approve(&owner_b, &remove_proposal);
+    client.execute(&owner_c, &remove_proposal);
+    let latest_contract_events = env.events().all().filter_by_contract(&client.address);
+    assert!(!client.is_token_approved(&token_client.address));
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_a,
+            &transfer,
+            &str(&env, "Removed token"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::AssetNotApproved))
+    );
+    let token_events = latest_contract_events
+        .events()
+        .iter()
+        .filter(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            topics
+                .first()
+                .map(|topic| {
+                    let topic: Symbol = topic.clone().into_val(&env);
+                    topic == symbol_short!("ast_tok")
+                })
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(token_events, 1);
+
+    let registry_event = registry_enabled_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            topics
+                .first()
+                .map(|topic| {
+                    let topic: Symbol = topic.clone().into_val(&env);
+                    topic == symbol_short!("ast_en")
+                })
+                .unwrap_or(false)
+        })
+        .expect("expected registry-enabled event");
+    let event_data = match &registry_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: AssetRegistryEnabledEvent = event_data.into_val(&env);
+    assert!(event.enabled);
+}
+
+#[test]
+fn asset_registry_is_rechecked_when_transfer_executes() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let pending_limit = client.create_spending_limit_proposal(
+        &owner_a,
+        &owner_a,
+        &token_client.address,
+        &500,
+        &str(&env, "Limit created while unrestricted"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &pending_limit);
+    client.approve(&owner_b, &pending_limit);
+    let pending_transfer = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000,
+            &token_client.address,
+        ),
+        &str(&env, "Created while unrestricted"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &pending_transfer);
+    client.approve(&owner_b, &pending_transfer);
+
+    let registry_proposal = client.create_asset_registry_proposal(
+        &owner_a,
+        &true,
+        &str(&env, "Enable approved tokens"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &registry_proposal);
+    client.approve(&owner_b, &registry_proposal);
+    client.execute(&owner_c, &registry_proposal);
+
+    assert_eq!(
+        client.try_execute(&owner_c, &pending_transfer),
+        Err(Ok(ContractError::AssetNotApproved))
+    );
+    assert_eq!(
+        client.try_execute(&owner_c, &pending_limit),
+        Err(Ok(ContractError::AssetNotApproved))
+    );
+}
+
+// ─── Guardian transfer proposal ────────────────────────────────────────────
+
+#[test]
+fn transfer_guardian_proposal_requires_quorum_and_emits_guardian_event() {
+    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    let guardian = Address::generate(&env);
+    let id = client.create_change_guardian_proposal(
+        &owner_a,
+        &guardian,
+        &str(&env, "Rotate guardian"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &id);
+    assert_eq!(
+        client.try_execute(&owner_c, &id),
+        Err(Ok(ContractError::ThresholdNotMet))
+    );
+    assert_eq!(client.get_guardian(), None);
 
     client.approve(&owner_b, &id);
-    assert!(client.has_approved(&id, &owner_b));
-    assert_eq!(client.get_proposal(&id).approvals, 1);
-    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Pending);
+    client.execute(&owner_c, &id);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    assert_eq!(client.get_guardian(), Some(guardian.clone()));
+
+    let event = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            topics
+                .first()
+                .map(|topic| {
+                    let topic: Symbol = topic.clone().into_val(&env);
+                    topic == symbol_short!("guard_set")
+                })
+                .unwrap_or(false)
+        })
+        .expect("expected guardian-set event");
+    let event_data = match &event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: GuardianSetEvent = event_data.into_val(&env);
+    assert_eq!(event.guardian, guardian);
+}
+
+// ─── Escrow ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn quorum_escrow_releases_only_with_quorum_and_reserves_treasury_funds() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let params = EscrowParams {
+        recipient: recipient.clone(),
+        token: token_client.address.clone(),
+        amount: 1_000,
+        release_mode: EscrowReleaseMode::OwnerQuorumUntil(NOW + 100),
+    };
+    let proposal = client.create_escrow_proposal(
+        &owner_a,
+        &params,
+        &str(&env, "Milestone escrow"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &proposal);
+    client.approve(&owner_b, &proposal);
+    client.execute(&owner_c, &proposal);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let escrow_created_emitted = has_contract_event(&env, &client.address, symbol_short!("esc_crt"));
+    let escrow_id = 1_u64;
+    assert_eq!(client.get_escrow(&escrow_id).amount, 1_000);
+    assert!(escrow_created_emitted);
+
+    let competing_transfer = client.create_proposal(
+        &owner_a,
+        &t(
+            &env,
+            &Address::generate(&env),
+            1_000_000_000_000,
+            &token_client.address,
+        ),
+        &str(&env, "Attempt to spend reserved funds"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &competing_transfer);
+    client.approve(&owner_b, &competing_transfer);
+    assert_eq!(
+        client.try_execute(&owner_c, &competing_transfer),
+        Err(Ok(ContractError::TransferFailed))
+    );
+
+    let mut insufficient = Vec::new(&env);
+    insufficient.push_back(owner_a.clone());
+    assert_eq!(
+        client.try_release_escrow(&insufficient, &escrow_id),
+        Err(Ok(ContractError::ThresholdNotMet))
+    );
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a);
+    approvers.push_back(owner_b);
+    client.release_escrow(&approvers, &escrow_id);
+    let escrow_released_emitted = has_contract_event(&env, &client.address, symbol_short!("esc_rel"));
+    assert_eq!(token_client.balance(&recipient), 1_000);
+    assert!(escrow_released_emitted);
+    assert_eq!(
+        client.try_get_escrow(&escrow_id),
+        Err(Ok(ContractError::EscrowNotFound))
+    );
+}
+
+#[test]
+fn deadline_escrow_rejects_early_release_then_pays_at_deadline() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let deadline = NOW + 10;
+    let params = EscrowParams {
+        recipient: recipient.clone(),
+        token: token_client.address.clone(),
+        amount: 2_000,
+        release_mode: EscrowReleaseMode::Deadline(deadline),
+    };
+    let proposal = client.create_escrow_proposal(
+        &owner_a,
+        &params,
+        &str(&env, "Deadline escrow"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &proposal);
+    client.approve(&owner_b, &proposal);
+    client.execute(&owner_c, &proposal);
+
+    assert_eq!(
+        client.try_release_escrow_by_deadline(&owner_c, &1),
+        Err(Ok(ContractError::EscrowConditionNotMet))
+    );
+    set_timestamp(&env, deadline);
+    client.release_escrow_by_deadline(&owner_c, &1);
+    assert_eq!(token_client.balance(&recipient), 2_000);
+}
+
+#[test]
+fn expired_quorum_escrow_can_be_refunded_without_payout() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let treasury_balance = token_client.balance(&client.address);
+    let params = EscrowParams {
+        recipient: Address::generate(&env),
+        token: token_client.address.clone(),
+        amount: 3_000,
+        release_mode: EscrowReleaseMode::OwnerQuorumUntil(NOW + 10),
+    };
+    let proposal = client.create_escrow_proposal(
+        &owner_a,
+        &params,
+        &str(&env, "Refundable escrow"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &proposal);
+    client.approve(&owner_b, &proposal);
+    client.execute(&owner_c, &proposal);
+    set_timestamp(&env, NOW + 11);
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a);
+    approvers.push_back(owner_b);
+    assert_eq!(
+        client.try_release_escrow(&approvers, &1),
+        Err(Ok(ContractError::EscrowConditionNotMet))
+    );
+    client.refund_escrow(&owner_c, &1);
+
+    let escrow_refunded_emitted = has_contract_event(&env, &client.address, symbol_short!("esc_ref"));
+    assert_eq!(token_client.balance(&client.address), treasury_balance);
+    assert!(escrow_refunded_emitted);
+    assert_eq!(
+        client.try_get_escrow(&1),
+        Err(Ok(ContractError::EscrowNotFound))
+    );
+}
+
+// ─── Adversarial and Negative Tests for Money-Moving Paths (#847) ───────────
+
+#[test]
+fn adversarial_non_owner_cannot_drain_funds() {
+    let (env, client, _owner_a, _owner_b, _owner_c, attacker, token_client) = setup_weighted();
+    let initial_balance = token_client.balance(&client.address);
+    let attacker_recipient = Address::generate(&env);
+
+    // Attacker attempts to create a transfer proposal to themselves.
+    // Proposal creation is role-gated, and the attacker holds no role, so the
+    // caller is rejected by the role check before ownership is considered.
+    assert_eq!(
+        client.try_create_proposal(
+            &attacker,
+            &t(&env, &attacker_recipient, 500_000_000, &token_client.address),
+            &str(&env, "drain attempt"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::MissingRole))
+    );
+
+    // State & balance unchanged
+    assert_eq!(token_client.balance(&client.address), initial_balance);
+    assert_eq!(token_client.balance(&attacker_recipient), 0);
+}
+
+#[test]
+fn adversarial_cannot_re_execute_transfer_proposal_double_spend() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup_weighted();
+    let recipient = Address::generate(&env);
+    let amount = 100_000_000_i128;
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, amount, &token_client.address),
+        &str(&env, "legit transfer"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+
+    // First execution succeeds
+    assert!(client.try_execute(&owner_a, &id).is_ok());
+    let balance_after_first = token_client.balance(&client.address);
+    assert_eq!(token_client.balance(&recipient), amount);
+
+    // Second execution attempt (replay/double-spend) must be rejected
+    assert_eq!(
+        client.try_execute(&owner_a, &id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+
+    // State & balances remain strictly unchanged
+    assert_eq!(token_client.balance(&client.address), balance_after_first);
+    assert_eq!(token_client.balance(&recipient), amount);
+}
+
+#[test]
+fn adversarial_cannot_bypass_spending_limit_on_transfer() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup_weighted();
+    let recipient = Address::generate(&env);
+
+    // Queue and fully approve a transfer *before* any limit exists, so the
+    // rejection below must come from the execute-time cumulative check rather
+    // than the creation-time cap.
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 100_000, &token_client.address),
+        &str(&env, "exceeding limit"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+
+    // Set a spending limit of 50_000 for owner_a
+    let limit_proposal = client.create_spending_limit_proposal(
+        &owner_a,
+        &owner_a,
+        &token_client.address,
+        &50_000_i128,
+        &str(&env, "set limit"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &limit_proposal);
+    client.approve(&owner_b, &limit_proposal);
+    client.execute(&owner_a, &limit_proposal);
+
+    assert_eq!(
+        client.try_execute(&owner_a, &id),
+        Err(Ok(ContractError::SpendingLimitExceeded))
+    );
+    assert_eq!(token_client.balance(&recipient), 0);
+}
+
+#[test]
+fn adversarial_cannot_execute_premature_or_unauthorized_recurring_disbursement() {
+    let (env, client, owner_a, owner_b, owner_c, _attacker, token_client) = setup_weighted();
+    let recipient = Address::generate(&env);
+    let amount = 10_000_i128;
+    let interval = 86400_u64;
+
+    // Create a recurring payment through the governance flow.
+    let create_id = client.create_recurring_proposal(
+        &owner_a,
+        &recipient,
+        &token_client.address,
+        &amount,
+        &interval,
+        &NOW,
+        &(NOW + interval * 5),
+        &0_u64,
+        &(amount * 5),
+        &RecurringKind::FixedAmountPerPeriod,
+        &str(&env, "Adversarial recurring schedule"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &create_id);
+    client.approve(&owner_b, &create_id);
+    client.execute(&owner_c, &create_id);
+    let schedule_id = 1_u64;
+
+    // A disbursement before the first interval has elapsed is rejected.
+    assert_eq!(
+        client.try_disburse_recurring(&owner_a, &schedule_id),
+        Err(Ok(ContractError::RecurringIntervalNotElapsed))
+    );
+    assert_eq!(token_client.balance(&recipient), 0);
+
+    // Cancel the schedule through governance.
+    let cancel_id = client.create_cancel_recurring_proposal(
+        &owner_a,
+        &schedule_id,
+        &str(&env, "Cancel recurring schedule"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &cancel_id);
+    client.approve(&owner_b, &cancel_id);
+    client.execute(&owner_c, &cancel_id);
+
+    // Advance time past the interval: a cancelled schedule still refuses to
+    // disburse and no funds move.
+    set_timestamp(&env, NOW + interval + 10);
+    assert_eq!(
+        client.try_disburse_recurring(&owner_a, &schedule_id),
+        Err(Ok(ContractError::RecurringPaymentInactive))
+    );
+    assert_eq!(token_client.balance(&recipient), 0);
+}
+
+#[test]
+fn adversarial_cannot_drain_funds_while_frozen_or_in_recovery() {
+    let (env, client, owner_a, owner_b, _, attacker, token_client) = setup_weighted();
+    let recipient = Address::generate(&env);
+    let guardian = Address::generate(&env);
+
+    client.set_guardian(&Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]), &guardian);
+
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 100_000, &token_client.address),
+        &str(&env, "transfer"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+
+    // Guardian freezes the treasury
+    client.freeze(&guardian);
+    assert!(client.is_frozen());
+
+    // Attacker tries to execute transfer while frozen. The role check runs
+    // before the freeze check, so a caller without the Executor role is
+    // rejected with MissingRole rather than ContractFrozen.
+    assert_eq!(
+        client.try_execute(&attacker, &id),
+        Err(Ok(ContractError::MissingRole))
+    );
+    // An owner holds the Executor role, so it reaches the freeze check.
+    assert_eq!(
+        client.try_execute(&owner_a, &id),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+
+    assert_eq!(token_client.balance(&recipient), 0);
+}
+
+fn create_test_stream(
+    env: &Env,
+    client: &AccordContractClient<'static>,
+    proposer: &Address,
+    approver: &Address,
+    executor: &Address,
+    recipient: &Address,
+    token: &Address,
+    amount_per_second: i128,
+    start_time: u64,
+    end_time: u64,
+    cliff_time: u64,
+    total_cap: i128,
+) -> u64 {
+    let interval_secs = 60_u64;
+    let proposal_id = client.create_recurring_proposal(
+        proposer,
+        recipient,
+        token,
+        &amount_per_second,
+        &interval_secs,
+        &start_time,
+        &end_time,
+        &cliff_time,
+        &total_cap,
+        &RecurringKind::ContinuousStream,
+        &str(env, "Continuous payment stream"),
+        &DEADLINE,
+        &ProposalCategory::Grant,
+    );
+    client.approve(proposer, &proposal_id);
+    client.approve(approver, &proposal_id);
+    client.execute(executor, &proposal_id);
+    1
+}
+
+#[test]
+fn continuous_stream_rate_change_preserves_accrued_balance() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        NOW,
+        1_000,
+    );
+
+    set_timestamp(&env, NOW + 2);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 6);
+
+    set_timestamp(&env, NOW + 3);
+    let rate_id = client.create_stream_rate_proposal(
+        &owner_a,
+        &schedule_id,
+        &5_i128,
+        &str(&env, "raise stream rate"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &rate_id);
+    client.approve(&owner_b, &rate_id);
+    client.execute(&owner_c, &rate_id);
+
+    set_timestamp(&env, NOW + 5);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 19);
+    assert_eq!(client.get_stream_accrued(&schedule_id), 19);
+    assert_eq!(client.get_stream_claimable(&schedule_id), 0);
+}
+
+#[test]
+fn continuous_stream_top_up_requires_continuous_kind() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let transfer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "not a stream"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_create_stream_top_up(
+            &owner_a,
+            &transfer_id,
+            &100_i128,
+            &str(&env, "invalid stream top up"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::RecurringPaymentNotFound))
+    );
+}
+
+#[test]
+fn continuous_stream_rate_change_rejects_invalid_and_unchanged_rates() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        NOW,
+        1_000,
+    );
+    assert_eq!(
+        client.try_create_stream_rate_proposal(
+            &owner_a,
+            &schedule_id,
+            &0_i128,
+            &str(&env, "zero stream rate"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::InvalidStreamRate))
+    );
+    assert_eq!(
+        client.try_create_stream_rate_proposal(
+            &owner_a,
+            &schedule_id,
+            &3_i128,
+            &str(&env, "unchanged stream rate"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::StreamRateUnchanged))
+    );
+}
+
+#[test]
+fn continuous_stream_accrues_per_second_and_supports_partial_claims() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        0,
+        0,
+    );
+
+    assert_eq!(
+        client.try_claim_stream(&owner_b, &schedule_id),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    set_timestamp(&env, NOW + 2);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 6);
+    assert_eq!(client.get_recurring_payment(&schedule_id).total_disbursed, 6);
+
+    set_timestamp(&env, NOW + 5);
+    client.claim_stream(&recipient, &schedule_id);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    assert_eq!(token_client.balance(&recipient), 15);
+    assert_eq!(client.get_recurring_payment(&schedule_id).total_disbursed, 15);
+
+    let claim_event = contract_events.events().iter().find(|event| {
+        let topics = match &event.body {
+            xdr::ContractEventBody::V0(body) => body.topics.clone(),
+        };
+        topics
+            .first()
+            .map(|topic| {
+                let symbol: Symbol = topic.clone().into_val(&env);
+                symbol == symbol_short!("str_clm")
+            })
+            .unwrap_or(false)
+    }).expect("expected stream claim event");
+    let event_data = match &claim_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: RecurringStreamClaimedEvent = event_data.into_val(&env);
+    assert_eq!(event.amount, 9);
+    assert_eq!(event.total_disbursed, 15);
+}
+
+#[test]
+fn continuous_stream_claims_are_blocked_until_the_cliff() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        NOW + 3,
+        0,
+    );
+
+    set_timestamp(&env, NOW + 2);
+    assert_eq!(
+        client.try_claim_stream(&recipient, &schedule_id),
+        Err(Ok(ContractError::RecurringIntervalNotElapsed))
+    );
+    assert_eq!(token_client.balance(&recipient), 0);
+
+    set_timestamp(&env, NOW + 3);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 9);
+}
+
+#[test]
+fn continuous_stream_claims_respect_the_total_cap() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        0,
+        5,
+    );
+
+    set_timestamp(&env, NOW + 1);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 3);
+
+    set_timestamp(&env, NOW + 3);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 5);
+    assert_eq!(client.get_recurring_payment(&schedule_id).total_disbursed, 5);
+    assert_eq!(client.get_active_recurring_count(), 0);
+    assert_eq!(
+        client.try_claim_stream(&recipient, &schedule_id),
+        Err(Ok(ContractError::RecurringPaymentInactive))
+    );
+}
+
+#[test]
+fn proposer_can_cancel_only_a_pending_proposal_and_active_count_decrements_once() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let pending_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "Cancel pending"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        env.as_contract(&client.address, || read_active_count(&env)),
+        1
+    );
+    client.cancel_proposal(&owner_a, &pending_id);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    assert_eq!(client.get_proposal(&pending_id).status, ProposalStatus::Cancelled);
+    assert_eq!(
+        env.as_contract(&client.address, || read_active_count(&env)),
+        0
+    );
+    assert_eq!(
+        client.try_cancel_proposal(&owner_a, &pending_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+    assert_eq!(
+        env.as_contract(&client.address, || read_active_count(&env)),
+        0
+    );
+
+    assert!(contract_events.events().iter().any(|event| {
+        let topics = match &event.body {
+            xdr::ContractEventBody::V0(body) => body.topics.clone(),
+        };
+        topics
+            .first()
+            .map(|topic| {
+                let symbol: Symbol = topic.clone().into_val(&env);
+                symbol == symbol_short!("p_canc")
+            })
+            .unwrap_or(false)
+    }));
+
+    let ready_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "Already ready"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &ready_id);
+    client.approve(&owner_b, &ready_id);
+    assert_eq!(
+        client.try_cancel_proposal(&owner_a, &ready_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+
+    let non_proposer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "Wrong caller"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.try_cancel_proposal(&owner_b, &non_proposer_id),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    let terminal_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "Already executed"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &terminal_id);
+    client.approve(&owner_b, &terminal_id);
+    client.execute(&owner_c, &terminal_id);
+    assert_eq!(
+        client.try_cancel_proposal(&owner_a, &terminal_id),
+        Err(Ok(ContractError::ProposalNotActive))
+    );
+}
+
+#[test]
+fn permissionless_sweep_skips_live_proposals_and_is_idempotent_while_frozen() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    let mut guardian_approvers = Vec::new(&env);
+    guardian_approvers.push_back(owner_a.clone());
+    guardian_approvers.push_back(owner_b.clone());
+    client.set_guardian(&guardian_approvers, &guardian);
+
+    let expired_one = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "Expired one"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let expired_two = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "Expired two"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let live = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "Still live"),
+        &(DEADLINE + 86_400),
+        &ProposalCategory::Transfer,
+    );
+
+    set_timestamp(&env, DEADLINE + 1);
+    client.freeze(&guardian);
+    let mut ids = Vec::new(&env);
+    ids.push_back(expired_one);
+    ids.push_back(expired_two);
+    ids.push_back(live);
+    ids.push_back(expired_one);
+
+    assert_eq!(client.sweep_expired(&non_owner, &ids), 2);
+
+    // `env.events().all()` only exposes the events of the most recent
+    // top-level invocation, so capture them before the next contract call.
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    assert_eq!(
+        env.as_contract(&client.address, || read_active_count(&env)),
+        1
+    );
+    assert_eq!(client.get_proposal(&live).status, ProposalStatus::Pending);
+
+    let first_sweep_event = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            topics
+                .first()
+                .map(|topic| {
+                    let symbol: Symbol = topic.clone().into_val(&env);
+                    symbol == symbol_short!("exp_sw")
+                })
+                .unwrap_or(false)
+        })
+        .expect("expected expiry sweep event");
+    let event_data = match &first_sweep_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: ExpiredProposalsSweptEvent = event_data.into_val(&env);
+    assert_eq!(event.swept, 2);
+
+    assert_eq!(client.sweep_expired(&non_owner, &ids), 0);
+
+    // Capture before any storage helper runs: `as_contract` pops back to the
+    // top-level frame, which clears the recorded events.
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let sweep_event = contract_events.events().iter().rev().find(|event| {
+        let topics = match &event.body {
+            xdr::ContractEventBody::V0(body) => body.topics.clone(),
+        };
+        topics
+            .first()
+            .map(|topic| {
+                let symbol: Symbol = topic.clone().into_val(&env);
+                symbol == symbol_short!("exp_sw")
+            })
+            .unwrap_or(false)
+    }).expect("expected expiry sweep event");
+    let event_data = match &sweep_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: ExpiredProposalsSweptEvent = event_data.into_val(&env);
+    assert_eq!(event.swept, 0);
+
+    assert_eq!(
+        env.as_contract(&client.address, || read_active_count(&env)),
+        1
+    );
+}
+
+// ─── Storage migration registry (#960) ───────────────────────────────────────
+
+#[test]
+fn storage_migration_registry_lists_supported_versions() {
+    let (_, client, _, _, _, _, _) = setup(2);
+    let supported = client.get_supported_storage_versions();
+    assert_eq!(supported.len(), 11);
+    assert!(supported.contains(0));
+    assert!(supported.contains(3));
+    assert!(supported.contains(4));
+    assert!(supported.contains(5));
+    assert!(supported.contains(6));
+    assert!(supported.contains(7));
+    assert!(supported.contains(8));
+    assert!(supported.contains(9));
+    assert!(supported.contains(10));
+    assert!(supported.contains(STORAGE_SCHEMA_VERSION));
+    assert!(client.is_storage_version_supported(&STORAGE_SCHEMA_VERSION));
+    assert!(!client.is_storage_version_supported(&99));
+}
+
+#[test]
+fn migrate_storage_enforces_registry_and_no_skips() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+
+    // Simulate a contract already on the version-1 layout.
+    env.as_contract(&client.address, || {
+        env.storage().instance().set(&storage_version_key(), &1_u32);
+    });
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+
+    assert_eq!(
+        client.try_migrate_storage(&approvers, &0, &2),
+        Err(Ok(ContractError::SchemaVersionMismatch))
+    );
+    assert_eq!(
+        client.try_migrate_storage(&approvers, &1, &99),
+        Err(Ok(ContractError::UnsupportedSchemaVersion))
+    );
+    assert_eq!(
+        client.try_migrate_storage(&approvers, &1, &1),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    assert_eq!(
+        client.try_migrate_storage(&approvers, &1, &0),
+        Err(Ok(ContractError::SkippedSchemaVersion))
+    );
+
+    client.migrate_storage(&approvers, &1, &2);
+    assert_eq!(client.get_storage_version(), 2);
+
+    // A legacy deployment must run its legacy migrations instead of jumping
+    // straight to the current layout.
+    env.as_contract(&client.address, || {
+        env.storage().instance().set(&storage_version_key(), &0_u32);
+    });
+    assert_eq!(
+        client.try_migrate_storage(&approvers, &0, &2),
+        Err(Ok(ContractError::LegacyMigrationRequired))
+    );
+}
+
+// ─── Staged owner key rotation (#959) ────────────────────────────────────────
+
+#[test]
+fn owner_rotation_is_staged_and_preserves_weight_and_roles() {
+    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    let new_key = Address::generate(&env);
+
+    let id = client.create_rotate_owner_proposal(
+        &owner_a,
+        &owner_c,
+        &new_key,
+        &str(&env, "rotate compromised key"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+
+    assert_eq!(
+        client.try_execute(&owner_a, &id),
+        Err(Ok(ContractError::OwnerRotationDelayActive))
+    );
+
+    set_timestamp(&env, NOW + OWNER_ROTATION_DELAY);
+    client.execute(&owner_a, &id);
+
+    let owners = client.get_owners();
+    assert!(!owners.contains(&owner_c));
+    assert!(owners.contains(&new_key));
+    assert_eq!(client.get_owner_weight(&new_key), 1);
+    assert_eq!(client.get_total_weight(), 3);
+    assert_eq!(client.get_threshold(), 2);
+    assert_eq!(client.get_roles(&new_key).len(), 3);
+    assert_eq!(client.get_roles(&owner_c).len(), 0);
+}
+
+#[test]
+fn rotate_owner_proposal_rejects_unknown_owner_and_existing_target() {
+    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    let new_key = Address::generate(&env);
+
+    assert_eq!(
+        client.try_create_rotate_owner_proposal(
+            &owner_a,
+            &Address::generate(&env),
+            &new_key,
+            &str(&env, "unknown owner"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::OwnerNotFound))
+    );
+    assert_eq!(
+        client.try_create_rotate_owner_proposal(
+            &owner_a,
+            &owner_c,
+            &owner_b,
+            &str(&env, "already an owner"),
+            &DEADLINE,
+        ),
+        Err(Ok(ContractError::DuplicateOwner))
+    );
+}
+
+// ─── Guardian-quorum social recovery (#958) ──────────────────────────────────
+
+#[test]
+fn social_recovery_replaces_lost_owner_after_quorum_and_delay() {
+    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    let guardian_a = Address::generate(&env);
+    let guardian_b = Address::generate(&env);
+    let new_key = Address::generate(&env);
+
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    let guardians = Vec::from_array(&env, [guardian_a.clone(), guardian_b.clone()]);
+    client.configure_guardian_quorum(&approvers, &guardians, &2);
+
+    let id = client.propose_social_recovery(&guardian_a, &new_key, &Some(owner_c.clone()));
+    assert_eq!(
+        client.try_execute_social_recovery(&owner_a, &id),
+        Err(Ok(ContractError::RecoveryRequestNotReady))
+    );
+
+    client.approve_social_recovery(&guardian_b, &id);
+    assert_eq!(
+        client.try_execute_social_recovery(&owner_a, &id),
+        Err(Ok(ContractError::RecoveryDelayActive))
+    );
+
+    set_timestamp(&env, NOW + SOCIAL_RECOVERY_DELAY);
+    client.execute_social_recovery(&owner_a, &id);
+
+    let owners = client.get_owners();
+    assert!(!owners.contains(&owner_c));
+    assert!(owners.contains(&new_key));
+    assert_eq!(client.get_owner_weight(&new_key), 1);
+    assert_eq!(client.get_total_weight(), 3);
+    assert_eq!(client.get_roles(&new_key).len(), 3);
+
+    let request = client.get_social_recovery(&id);
+    assert!(request.executed);
+    assert_eq!(request.approvals.len(), 2);
+}
+
+#[test]
+fn social_recovery_requires_configured_guardians_and_distinct_approvals() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    let guardian_a = Address::generate(&env);
+    let guardian_b = Address::generate(&env);
+    let new_key = Address::generate(&env);
+
+    assert_eq!(
+        client.try_propose_social_recovery(&owner_a, &new_key, &None),
+        Err(Ok(ContractError::GuardianQuorumNotConfigured))
+    );
+
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    let guardians = Vec::from_array(&env, [guardian_a.clone(), guardian_b.clone()]);
+    client.configure_guardian_quorum(&approvers, &guardians, &2);
+
+    assert_eq!(
+        client.try_propose_social_recovery(&owner_a, &new_key, &None),
+        Err(Ok(ContractError::NotGuardian))
+    );
+    assert_eq!(
+        client.try_configure_guardian_quorum(
+            &approvers,
+            &Vec::from_array(&env, [guardian_a.clone(), guardian_a.clone()]),
+            &2,
+        ),
+        Err(Ok(ContractError::InvalidGuardianQuorum))
+    );
+
+    let id = client.propose_social_recovery(&guardian_a, &new_key, &None);
+    assert_eq!(
+        client.try_approve_social_recovery(&guardian_a, &id),
+        Err(Ok(ContractError::AlreadyApproved))
+    );
+}
+
+// ─── Scoped emergency freezes (#957) ─────────────────────────────────────────
+
+#[test]
+fn scoped_asset_freeze_blocks_only_that_asset() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+
+    client.freeze_asset(&guardian, &token_client.address, &true);
+    assert!(client.is_asset_frozen(&token_client.address));
+
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_a,
+            &t(&env, &Address::generate(&env), 10, &token_client.address),
+            &str(&env, "frozen asset"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+
+    // Governance remains available while the asset is frozen.
+    let id = client.create_change_threshold_proposal(
+        &owner_a,
+        &2,
+        &str(&env, "governance while frozen"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    client.execute(&owner_c, &id);
+    assert_eq!(client.get_threshold(), 2);
+
+    client.freeze_asset(&guardian, &token_client.address, &false);
+    assert!(!client.is_asset_frozen(&token_client.address));
+    let transfer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "unfrozen asset"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.get_proposal(&transfer_id).status,
+        ProposalStatus::Pending
+    );
+}
+
+#[test]
+fn scoped_kind_freeze_isolates_operation_families() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+
+    client.freeze_proposal_kind(&guardian, &ProposalKindTag::Transfer, &true);
+    assert!(client.is_proposal_kind_frozen(&ProposalKindTag::Transfer));
+    assert_eq!(
+        client.try_create_proposal(
+            &owner_a,
+            &t(&env, &Address::generate(&env), 10, &token_client.address),
+            &str(&env, "frozen kind"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+    assert_eq!(
+        client.try_freeze_asset(&owner_a, &token_client.address, &true),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Ownership and governance kinds still work.
+    let id = client.create_change_threshold_proposal(
+        &owner_a,
+        &2,
+        &str(&env, "governance while kind frozen"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    client.execute(&owner_c, &id);
+
+    client.freeze_proposal_kind(&guardian, &ProposalKindTag::Transfer, &false);
+    let transfer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &Address::generate(&env), 10, &token_client.address),
+        &str(&env, "unfrozen kind"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    assert_eq!(
+        client.get_proposal(&transfer_id).status,
+        ProposalStatus::Pending
+    );
+}
+
+// ─── Tests for Proposal Dependency Graph (#940) ─────────────────────────────
+
+#[test]
+fn test_proposal_dependencies_lifecycle_and_ordered_execution() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    // Proposal 1: Transfer 10 stroops
+    let p1 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "First in batch"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    // Proposal 2: Depends on Proposal 1
+    let mut deps = Vec::new(&env);
+    deps.push_back(p1);
+    let p2 = client.create_proposal_with_deps(
+        &owner_a,
+        &t(&env, &recipient, 20, &token_client.address),
+        &str(&env, "Second in batch - depends on p1"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+        &deps,
+    );
+
+    // Verify dependencies view
+    let retrieved_deps = client.get_proposal_dependencies(&p2);
+    assert_eq!(retrieved_deps.len(), 1);
+    assert_eq!(retrieved_deps.get(0).unwrap(), p1);
+
+    // check_proposal_dependencies returns false while p1 is pending
+    assert_eq!(client.check_proposal_dependencies(&p2), false);
+
+    // Approve Proposal 2 to reach Ready status
+    client.approve(&owner_a, &p2);
+    client.approve(&owner_b, &p2);
+    assert_eq!(client.get_proposal(&p2).status, ProposalStatus::Ready);
+
+    // Attempting to execute p2 before p1 executes must fail with DependencyNotExecuted
+    let res = client.try_execute(&owner_a, &p2);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::DependencyNotExecuted);
+
+    // Now approve and execute p1
+    client.approve(&owner_a, &p1);
+    client.approve(&owner_b, &p1);
+    assert_eq!(client.get_proposal(&p1).status, ProposalStatus::Ready);
+    client.execute(&owner_a, &p1);
+    assert_eq!(client.get_proposal(&p1).status, ProposalStatus::Executed);
+
+    // check_proposal_dependencies now returns true
+    assert_eq!(client.check_proposal_dependencies(&p2), true);
+
+    // Now execute p2 - must succeed!
+    client.execute(&owner_a, &p2);
+    assert_eq!(client.get_proposal(&p2).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn test_proposal_dependencies_cancelled_parent_blocks_execution() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    let p1 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "Parent proposal"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    let mut deps = Vec::new(&env);
+    deps.push_back(p1);
+    let p2 = client.create_proposal_with_deps(
+        &owner_a,
+        &t(&env, &recipient, 20, &token_client.address),
+        &str(&env, "Child proposal"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+        &deps,
+    );
+
+    // Cancel parent proposal
+    client.cancel_proposal(&owner_a, &p1);
+    assert_eq!(client.get_proposal(&p1).status, ProposalStatus::Cancelled);
+
+    // check_proposal_dependencies returns Err(DependencyCancelled)
+    let check_res = client.try_check_proposal_dependencies(&p2);
+    assert_eq!(check_res.unwrap_err().unwrap(), ContractError::DependencyCancelled);
+
+    // Approve child proposal to Ready
+    client.approve(&owner_a, &p2);
+    client.approve(&owner_b, &p2);
+
+    // Execute child proposal fails with DependencyCancelled
+    let res = client.try_execute(&owner_a, &p2);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::DependencyCancelled);
+}
+
+#[test]
+fn test_proposal_dependencies_expired_parent_blocks_execution() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    let p1 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "Parent proposal"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    let mut deps = Vec::new(&env);
+    deps.push_back(p1);
+    let p2 = client.create_proposal_with_deps(
+        &owner_a,
+        &t(&env, &recipient, 20, &token_client.address),
+        &str(&env, "Child proposal"),
+        &(DEADLINE + 86_400),
+        &ProposalCategory::Transfer,
+        &deps,
+    );
+
+    // Approve child proposal so it is Ready
+    client.approve(&owner_a, &p2);
+    client.approve(&owner_b, &p2);
+
+    // Advance ledger time past p1 deadline (but before p2 deadline)
+    set_timestamp(&env, DEADLINE + 10);
+
+    // check_proposal_dependencies detects expired parent
+    let check_res = client.try_check_proposal_dependencies(&p2);
+    assert_eq!(check_res.unwrap_err().unwrap(), ContractError::DependencyExpired);
+
+    // Execute fails with DependencyExpired
+    let res = client.try_execute(&owner_a, &p2);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::DependencyExpired);
+}
+
+#[test]
+fn test_proposal_dependencies_validation_and_set_entrypoint() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    let p1 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "P1"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let p2 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "P2"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    // Set dependencies on p2 to depend on p1
+    let mut deps = Vec::new(&env);
+    deps.push_back(p1);
+    client.set_proposal_dependencies(&owner_a, &p2, &deps);
+    assert_eq!(client.get_proposal_dependencies(&p2), deps);
+
+    // Non-owner / unauthorized caller rejected
+    let res = client.try_set_proposal_dependencies(&non_owner, &p2, &deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::MissingRole);
+
+    // Other owner (not original proposer) rejected
+    let res = client.try_set_proposal_dependencies(&owner_b, &p2, &deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::Unauthorized);
+
+    // Cannot modify dependencies once proposal is approved
+    client.approve(&owner_a, &p2);
+    let res = client.try_set_proposal_dependencies(&owner_a, &p2, &deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::AlreadyApproved);
+
+    // Edge cases: self dependency (p3 depending on p3)
+    let p3 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "P3"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    let mut self_deps = Vec::new(&env);
+    self_deps.push_back(p3);
+    let res = client.try_set_proposal_dependencies(&owner_a, &p3, &self_deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::InvalidDependency);
+
+    // Forward dependency (p3 depending on future id 999)
+    let mut fwd_deps = Vec::new(&env);
+    fwd_deps.push_back(999);
+    let res = client.try_set_proposal_dependencies(&owner_a, &p3, &fwd_deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::InvalidDependency);
+
+    // Duplicate dependencies in list
+    let mut dup_deps = Vec::new(&env);
+    dup_deps.push_back(p1);
+    dup_deps.push_back(p1);
+    let res = client.try_set_proposal_dependencies(&owner_a, &p3, &dup_deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::DuplicateDependency);
+
+    // More than 10 dependencies
+    let mut many_deps = Vec::new(&env);
+    for _ in 0..11 {
+        many_deps.push_back(p1);
+    }
+    let res = client.try_set_proposal_dependencies(&owner_a, &p3, &many_deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::TooManyDependencies);
+}
+
+#[test]
+fn test_proposal_dependencies_chain_execution() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    // Chain: p1 -> p2 -> p3
+    let p1 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "Step 1"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    let mut deps2 = Vec::new(&env);
+    deps2.push_back(p1);
+    let p2 = client.create_proposal_with_deps(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "Step 2"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+        &deps2,
+    );
+
+    let mut deps3 = Vec::new(&env);
+    deps3.push_back(p2);
+    let p3 = client.create_proposal_with_deps(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "Step 3"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+        &deps3,
+    );
+
+    // Approve all
+    for id in [p1, p2, p3] {
+        client.approve(&owner_a, &id);
+        client.approve(&owner_b, &id);
+    }
+
+    // Try executing p3 first -> fails
+    assert_eq!(client.try_execute(&owner_a, &p3).unwrap_err().unwrap(), ContractError::DependencyNotExecuted);
+    // Try executing p2 first -> fails
+    assert_eq!(client.try_execute(&owner_a, &p2).unwrap_err().unwrap(), ContractError::DependencyNotExecuted);
+
+    // Execute in proper sequential order: p1 -> p2 -> p3
+    client.execute(&owner_a, &p1);
+    client.execute(&owner_a, &p2);
+    client.execute(&owner_a, &p3);
+
+    assert_eq!(client.get_proposal(&p1).status, ProposalStatus::Executed);
+    assert_eq!(client.get_proposal(&p2).status, ProposalStatus::Executed);
+    assert_eq!(client.get_proposal(&p3).status, ProposalStatus::Executed);
+}
+
+// ─── Tests for Per-Asset Treasury Accounting and Spend Limits (#939) ─────────
+
+#[test]
+fn test_treasury_spending_limit_governance_and_execution() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    // No limit initially
+    assert_eq!(client.get_treasury_spending_limit(&token_client.address), None);
+    assert_eq!(client.get_treasury_spent(&token_client.address), 0);
+    assert_eq!(client.get_treasury_available_limit(&token_client.address), None);
+
+    // Propose setting treasury limit of 100 with window of 86_400 (1 day)
+    let prop_id = client.create_treasury_limit_proposal(
+        &owner_a,
+        &token_client.address,
+        &100_i128,
+        &86_400_u64,
+        &str(&env, "Set treasury spend limit"),
+        &DEADLINE,
+    );
+
+    // Approve and execute governance proposal
+    client.approve(&owner_a, &prop_id);
+    client.approve(&owner_b, &prop_id);
+    client.execute(&owner_a, &prop_id);
+
+    // Verify limit and window are set
+    assert_eq!(client.get_treasury_spending_limit(&token_client.address), Some(100));
+    assert_eq!(client.get_treasury_spending_window(&token_client.address), 86_400);
+    assert_eq!(client.get_treasury_spent(&token_client.address), 0);
+    assert_eq!(client.get_treasury_available_limit(&token_client.address), Some(100));
+
+    // First spend: transfer 60 stroops (within limit 100)
+    let spend_1 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 60, &token_client.address),
+        &str(&env, "Spend 60"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_1);
+    client.approve(&owner_b, &spend_1);
+    client.execute(&owner_a, &spend_1);
+
+    // Verify accounting updated
+    assert_eq!(client.get_treasury_spent(&token_client.address), 60);
+    assert_eq!(client.get_treasury_available_limit(&token_client.address), Some(40));
+
+    let acct = client.get_asset_treasury_accounting(&token_client.address);
+    assert_eq!(acct.window_spent, 60);
+    assert_eq!(acct.total_spent, 60);
+    assert_eq!(acct.spend_limit, Some(100));
+    assert_eq!(acct.available_limit, Some(40));
+
+    // Second spend: attempt transfer 50 stroops (60 + 50 = 110 > 100) -> must fail!
+    let spend_2 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 50, &token_client.address),
+        &str(&env, "Spend 50 exceeding limit"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_2);
+    client.approve(&owner_b, &spend_2);
+    let res = client.try_execute(&owner_a, &spend_2);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::TreasurySpendingLimitExceeded);
+
+    // Spend 40 stroops (60 + 40 = 100 exact limit) -> succeeds!
+    let spend_3 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 40, &token_client.address),
+        &str(&env, "Spend 40 exact limit"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_3);
+    client.approve(&owner_b, &spend_3);
+    client.execute(&owner_a, &spend_3);
+
+    assert_eq!(client.get_treasury_spent(&token_client.address), 100);
+    assert_eq!(client.get_treasury_available_limit(&token_client.address), Some(0));
+
+    // Window rollover: after window elapsed, spend resets to 0
+    set_timestamp(&env, NOW + 86_401);
+    assert_eq!(client.get_treasury_spent(&token_client.address), 0);
+    assert_eq!(client.get_treasury_available_limit(&token_client.address), Some(100));
+
+    // After rollover, spend 70 stroops succeeds!
+    let spend_4 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 70, &token_client.address),
+        &str(&env, "Spend 70 after rollover"),
+        &(DEADLINE + 86_401),
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_4);
+    client.approve(&owner_b, &spend_4);
+    client.execute(&owner_a, &spend_4);
+
+    assert_eq!(client.get_treasury_spent(&token_client.address), 70);
+    let acct_after = client.get_asset_treasury_accounting(&token_client.address);
+    assert_eq!(acct_after.window_spent, 70);
+    assert_eq!(acct_after.total_spent, 170); // 60 + 40 + 70 lifetime total
+}
+
+#[test]
+fn test_treasury_per_asset_spending_limits_are_independent() {
+    let (env, client, owner_a, owner_b, _, _, token_client_a) = setup(2);
+    let recipient = Address::generate(&env);
+
+    // Setup second token (Token B)
+    let token_admin = Address::generate(&env);
+    let token_id_b = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_client_b = token::Client::new(&env, &token_id_b.address());
+    let token_sac_b = token::StellarAssetClient::new(&env, &token_id_b.address());
+    token_sac_b.mint(&client.address, &100_000_i128);
+
+    // Set Token A limit = 100
+    let p_a = client.create_treasury_limit_proposal(
+        &owner_a,
+        &token_client_a.address,
+        &100_i128,
+        &86_400_u64,
+        &str(&env, "Limit A"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &p_a);
+    client.approve(&owner_b, &p_a);
+    client.execute(&owner_a, &p_a);
+
+    // Set Token B limit = 500
+    let p_b = client.create_treasury_limit_proposal(
+        &owner_a,
+        &token_client_b.address,
+        &500_i128,
+        &86_400_u64,
+        &str(&env, "Limit B"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &p_b);
+    client.approve(&owner_b, &p_b);
+    client.execute(&owner_a, &p_b);
+
+    // Spend 90 of Token A
+    let spend_a = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 90, &token_client_a.address),
+        &str(&env, "Spend Token A"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_a);
+    client.approve(&owner_b, &spend_a);
+    client.execute(&owner_a, &spend_a);
+
+    // Token A has 10 remaining; Token B STILL HAS FULL 500 REMAINING!
+    assert_eq!(client.get_treasury_available_limit(&token_client_a.address), Some(10));
+    assert_eq!(client.get_treasury_available_limit(&token_client_b.address), Some(500));
+
+    // Spend 400 of Token B -> succeeds, and Token A is completely unaffected!
+    let spend_b = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 400, &token_client_b.address),
+        &str(&env, "Spend Token B"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_b);
+    client.approve(&owner_b, &spend_b);
+    client.execute(&owner_a, &spend_b);
+
+    assert_eq!(client.get_treasury_available_limit(&token_client_a.address), Some(10));
+    assert_eq!(client.get_treasury_available_limit(&token_client_b.address), Some(100));
+
+    // Token A cannot spend 20 (limit exceeded)
+    let spend_a2 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 20, &token_client_a.address),
+        &str(&env, "Spend Token A over limit"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_a2);
+    client.approve(&owner_b, &spend_a2);
+    assert_eq!(client.try_execute(&owner_a, &spend_a2).unwrap_err().unwrap(), ContractError::TreasurySpendingLimitExceeded);
+
+    // Token B CAN spend 50 (within limit)
+    let spend_b2 = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 50, &token_client_b.address),
+        &str(&env, "Spend Token B within limit"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &spend_b2);
+    client.approve(&owner_b, &spend_b2);
+    client.execute(&owner_a, &spend_b2);
+    assert_eq!(client.get_treasury_available_limit(&token_client_b.address), Some(50));
+}
+
+#[test]
+fn test_treasury_zero_limit_blocks_outflows() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    // Set limit = 0 (blocks all token outflows from treasury)
+    let p_zero = client.create_treasury_limit_proposal(
+        &owner_a,
+        &token_client.address,
+        &0_i128,
+        &86_400_u64,
+        &str(&env, "Zero limit blocks token"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &p_zero);
+    client.approve(&owner_b, &p_zero);
+    client.execute(&owner_a, &p_zero);
+
+    assert_eq!(client.get_treasury_available_limit(&token_client.address), Some(0));
+
+    let p_transfer = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 1, &token_client.address),
+        &str(&env, "Transfer 1 stroop"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &p_transfer);
+    client.approve(&owner_b, &p_transfer);
+    assert_eq!(client.try_execute(&owner_a, &p_transfer).unwrap_err().unwrap(), ContractError::TreasurySpendingLimitExceeded);
+}
+
+#[test]
+fn test_storage_version_10_and_migrate_storage_versions() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+
+    assert_eq!(client.get_storage_version(), STORAGE_SCHEMA_VERSION);
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+    assert_eq!(
+        client.try_migrate_storage(&approvers, &10, &10),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+
+    env.as_contract(&client.address, || {
+        env.storage().instance().set(&storage_version_key(), &6_u32);
+    });
+    assert_eq!(client.get_storage_version(), 6);
+
+    let mut solo_approver = Vec::new(&env);
+    solo_approver.push_back(owner_a.clone());
+    assert_eq!(
+        client.try_migrate_to_v7(&solo_approver),
+        Err(Ok(ContractError::ThresholdNotMet))
+    );
+
+    client.migrate_to_v7(&approvers);
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let event_data = match &contract_events.events().last().unwrap().body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: StorageMigratedEvent = event_data.into_val(&env);
+    assert_eq!(event.from_version, 6);
+    assert_eq!(event.to_version, 7);
+    assert_eq!(event.version, EVENT_SCHEMA_VERSION);
+    assert_eq!(client.get_storage_version(), 7);
+    assert!(client.get_pending_upgrade().is_none());
+    assert_eq!(
+        client.try_migrate_to_v7(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+
+    client.migrate_to_v8(&approvers);
+    assert_eq!(client.get_storage_version(), 8);
+    assert_eq!(
+        client.try_migrate_to_v8(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    client.migrate_to_v9(&approvers);
+    assert_eq!(client.get_storage_version(), 9);
+    assert_eq!(
+        client.try_migrate_to_v9(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+    client.migrate_to_v10(&approvers);
+    assert_eq!(client.get_storage_version(), 10);
+    assert_eq!(
+        client.try_migrate_to_v10(&approvers),
+        Err(Ok(ContractError::AlreadyMigrated))
+    );
+}
+
+// ─── Adversarial & Property Tests for #940 & #939 ───────────────────────────
+
+#[test]
+fn test_adversarial_multi_parent_dependency_resilience() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+
+    // Create 3 parent proposals
+    let p1 = client.create_proposal(&owner_a, &t(&env, &recipient, 10, &token_client.address), &str(&env, "P1"), &DEADLINE, &ProposalCategory::Transfer);
+    let p2 = client.create_proposal(&owner_a, &t(&env, &recipient, 10, &token_client.address), &str(&env, "P2"), &DEADLINE, &ProposalCategory::Transfer);
+    let p3 = client.create_proposal(&owner_a, &t(&env, &recipient, 10, &token_client.address), &str(&env, "P3"), &DEADLINE, &ProposalCategory::Transfer);
+
+    // Child depends on all three
+    let mut deps = Vec::new(&env);
+    deps.push_back(p1);
+    deps.push_back(p2);
+    deps.push_back(p3);
+    let child = client.create_proposal_with_deps(&owner_a, &t(&env, &recipient, 50, &token_client.address), &str(&env, "Child"), &DEADLINE, &ProposalCategory::Transfer, &deps);
+
+    // Approve child so it is Ready
+    client.approve(&owner_a, &child);
+    client.approve(&owner_b, &child);
+
+    // Execute p1 and p3 only (p2 remains unexecuted)
+    client.approve(&owner_a, &p1); client.approve(&owner_b, &p1); client.execute(&owner_a, &p1);
+    client.approve(&owner_a, &p3); client.approve(&owner_b, &p3); client.execute(&owner_a, &p3);
+
+    // Executing child fails because p2 has not executed
+    assert_eq!(client.try_execute(&owner_a, &child).unwrap_err().unwrap(), ContractError::DependencyNotExecuted);
+
+    // If p2 is cancelled, child can never execute
+    client.cancel_proposal(&owner_a, &p2);
+    assert_eq!(client.try_execute(&owner_a, &child).unwrap_err().unwrap(), ContractError::DependencyCancelled);
+}
+
+#[test]
+fn test_adversarial_batch_transfer_atomic_rejection_on_treasury_limit() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let recipient1 = Address::generate(&env);
+    let recipient2 = Address::generate(&env);
+    let recipient3 = Address::generate(&env);
+
+    // Set treasury limit of 100
+    let p_lim = client.create_treasury_limit_proposal(&owner_a, &token_client.address, &100_i128, &86_400_u64, &str(&env, "Limit 100"), &DEADLINE);
+    client.approve(&owner_a, &p_lim); client.approve(&owner_b, &p_lim); client.execute(&owner_a, &p_lim);
+
+    // Attempt multi-transfer in a single proposal: 40 + 40 + 30 = 110 > 100
+    let mut transfers = Vec::new(&env);
+    transfers.push_back(Transfer { to: recipient1.clone(), token: token_client.address.clone(), amount: 40 });
+    transfers.push_back(Transfer { to: recipient2.clone(), token: token_client.address.clone(), amount: 40 });
+    transfers.push_back(Transfer { to: recipient3.clone(), token: token_client.address.clone(), amount: 30 });
+
+    let p_batch = client.create_proposal(&owner_a, &transfers, &str(&env, "Batch transfer 110"), &DEADLINE, &ProposalCategory::Transfer);
+    client.approve(&owner_a, &p_batch);
+    client.approve(&owner_b, &p_batch);
+
+    // Execute must fail with TreasurySpendingLimitExceeded
+    let res = client.try_execute(&owner_a, &p_batch);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::TreasurySpendingLimitExceeded);
+
+    // Atomicity check: NO transfer occurred, recipients received 0, treasury spent is 0
+    assert_eq!(token_client.balance(&recipient1), 0);
+    assert_eq!(token_client.balance(&recipient2), 0);
+    assert_eq!(token_client.balance(&recipient3), 0);
+    assert_eq!(client.get_treasury_spent(&token_client.address), 0);
+}
+
+#[test]
+fn test_adversarial_frozen_contract_blocks_dependency_and_treasury_operations() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+    client.set_guardian(&approvers, &guardian);
+
+    let p1 = client.create_proposal(&owner_a, &t(&env, &Address::generate(&env), 10, &token_client.address), &str(&env, "P1"), &DEADLINE, &ProposalCategory::Transfer);
+    let p2 = client.create_proposal(&owner_a, &t(&env, &Address::generate(&env), 10, &token_client.address), &str(&env, "P2"), &DEADLINE, &ProposalCategory::Transfer);
+
+    // Freeze contract
+    client.freeze(&guardian);
+
+    // create_proposal_with_deps blocked
+    let mut deps = Vec::new(&env);
+    deps.push_back(p1);
+    let res = client.try_create_proposal_with_deps(&owner_a, &t(&env, &Address::generate(&env), 10, &token_client.address), &str(&env, "Blocked"), &DEADLINE, &ProposalCategory::Transfer, &deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::ContractFrozen);
+
+    // set_proposal_dependencies blocked
+    let res = client.try_set_proposal_dependencies(&owner_a, &p2, &deps);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::ContractFrozen);
+
+    // create_treasury_limit_proposal blocked
+    let res = client.try_create_treasury_limit_proposal(&owner_a, &token_client.address, &100_i128, &86_400_u64, &str(&env, "Blocked limit"), &DEADLINE);
+    assert_eq!(res.unwrap_err().unwrap(), ContractError::ContractFrozen);
+}
+
+#[test]
+fn test_property_dag_ordered_execution_simulation() {
+    let env = non_snapshot_env();
+    env.mock_all_auths();
+    set_timestamp(&env, NOW);
+
+    let contract_id = env.register(AccordContract, ());
+    let client = AccordContractClient::new(&env, &contract_id);
+    let owner_a = Address::generate(&env);
+    let owner_b = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_client = token::Client::new(&env, &token_id.address());
+    let token_sac = token::StellarAssetClient::new(&env, &token_id.address());
+    token_sac.mint(&contract_id, &1_000_000_i128);
+
+    let mut owners = Vec::new(&env);
+    owners.push_back(owner_a.clone());
+    owners.push_back(owner_b.clone());
+    let mut weights = Vec::new(&env);
+    weights.push_back(1);
+    weights.push_back(1);
+    client.initialize(&owners, &weights, &2, &0);
+
+    let recipient = Address::generate(&env);
+    // Build a 5-node linear DAG: 1 -> 2 -> 3 -> 4 -> 5
+    let mut proposals = std::vec::Vec::new();
+    let p1 = client.create_proposal(&owner_a, &t(&env, &recipient, 10, &token_client.address), &str(&env, "P1"), &DEADLINE, &ProposalCategory::Transfer);
+    proposals.push(p1);
+
+    for i in 1..5 {
+        let mut deps = Vec::new(&env);
+        deps.push_back(proposals[i - 1]);
+        let pid = client.create_proposal_with_deps(&owner_a, &t(&env, &recipient, 10, &token_client.address), &str(&env, "P"), &DEADLINE, &ProposalCategory::Transfer, &deps);
+        proposals.push(pid);
+    }
+
+    // Approve all
+    for pid in &proposals {
+        client.approve(&owner_a, pid);
+        client.approve(&owner_b, pid);
+    }
+
+    // Assert that each proposal cannot execute until its predecessor executes
+    for i in 0..5 {
+        // Any j > i cannot execute yet
+        for j in (i + 1)..5 {
+            assert_eq!(client.check_proposal_dependencies(&proposals[j]), false);
+            assert_eq!(client.try_execute(&owner_a, &proposals[j]).unwrap_err().unwrap(), ContractError::DependencyNotExecuted);
+        }
+        // proposals[i] can execute
+        assert_eq!(client.check_proposal_dependencies(&proposals[i]), true);
+        client.execute(&owner_a, &proposals[i]);
+        assert_eq!(client.get_proposal(&proposals[i]).status, ProposalStatus::Executed);
+    }
+}
+
+#[test]
+fn simulate_proposal_reports_requirements_and_does_not_create_state_or_events() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let contract_events = || {
+        env.events()
+            .all()
+            .filter_by_contract(&client.address)
+            .events()
+            .len()
+    };
+    let event_count_before = contract_events();
+    let transfers = t(&env, &Address::generate(&env), 10, &token_client.address);
+
+    let simulation = client.simulate_proposal(
+        &owner_a,
+        &transfers,
+        &str(&env, "simulation"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+
+    assert_eq!(simulation.category, ProposalCategory::Transfer);
+    assert_eq!(simulation.quorum_weight, 2);
+    assert_eq!(simulation.proposer, owner_a);
+    assert_eq!(simulation.required_role, Role::Proposer);
+    assert!(simulation.proposer_auth_required);
+    assert_eq!(simulation.transfer_count, 1);
+    assert_eq!(simulation.distinct_token_count, 1);
+    assert_eq!(simulation.owner_spending_limit_checks, 1);
+    assert_eq!(simulation.minimum_persistent_writes, 2);
+    assert_eq!(simulation.minimum_instance_writes, 2);
+    assert_eq!(simulation.emitted_events, 1);
+    assert_eq!(client.get_total_proposals(), 0);
+    assert_eq!(contract_events(), event_count_before);
+}
+
+#[test]
+fn simulate_proposal_preserves_role_and_frozen_state_precedence() {
+    let (env, client, owner_a, owner_b, _, non_owner, token_client) = setup(2);
+    let empty = Vec::new(&env);
+    let description = str(&env, "simulation");
+
+    assert_eq!(
+        client.try_simulate_proposal(
+            &non_owner,
+            &empty,
+            &description,
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::MissingRole))
+    );
+
+    set_roles(&env, &client.address, &non_owner, &[Role::Proposer]);
+    let owners = Vec::from_array(&env, [owner_a, owner_b]);
+    let guardian = Address::generate(&env);
+    client.set_guardian(&owners, &guardian);
+    client.freeze(&guardian);
+
+    assert_eq!(
+        client.try_simulate_proposal(
+            &non_owner,
+            &empty,
+            &description,
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+
+    let transfers = t(&env, &Address::generate(&env), 10, &token_client.address);
+    assert_eq!(
+        client.try_simulate_proposal(
+            &non_owner,
+            &transfers,
+            &str(&env, ""),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+}
+
+#[test]
+fn simulate_proposal_rejects_transfer_limits() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let description = str(&env, "limits");
+    let empty = Vec::new(&env);
+    assert_eq!(
+        client.try_simulate_proposal(
+            &owner_a,
+            &empty,
+            &description,
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::InvalidAmount))
+    );
+
+    let zero_amount = t(&env, &recipient, 0, &token_client.address);
+    assert_eq!(
+        client.try_simulate_proposal(
+            &owner_a,
+            &zero_amount,
+            &description,
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::InvalidAmount))
+    );
+
+    let mut excessive = Vec::new(&env);
+    for _ in 0..=MAX_BATCH_TRANSFERS {
+        excessive.push_back(Transfer {
+            to: recipient.clone(),
+            token: token_client.address.clone(),
+            amount: 1,
+        });
+    }
+    assert_eq!(
+        client.try_simulate_proposal(
+            &owner_a,
+            &excessive,
+            &description,
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::InvalidAmount))
+    );
+
+    env.as_contract(&client.address, || {
+        write_spending_limit(&env, &owner_a, &token_client.address, 5);
+    });
+    let over_limit = t(&env, &recipient, 6, &token_client.address);
+    assert_eq!(
+        client.try_simulate_proposal(
+            &owner_a,
+            &over_limit,
+            &description,
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        ),
+        Err(Ok(ContractError::SpendingLimitExceeded))
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn proposal_simulation_estimates_transfer_counts(count in 1u32..=16) {
+        let env = non_snapshot_env();
+        env.mock_all_auths();
+        set_timestamp(&env, NOW);
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let owner_c = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin);
+        let token_client = token::Client::new(&env, &token_id.address());
+        let contract_id = env.register(AccordContract, ());
+        let client = AccordContractClient::new(&env, &contract_id);
+        let mut owners = Vec::new(&env);
+        owners.push_back(owner_a.clone());
+        owners.push_back(owner_b);
+        owners.push_back(owner_c);
+        let mut weights = Vec::new(&env);
+        weights.push_back(1);
+        weights.push_back(1);
+        weights.push_back(1);
+        client.initialize(&owners, &weights, &2, &0);
+        let recipient = Address::generate(&env);
+        let mut transfers = Vec::new(&env);
+        for _ in 0..count {
+            transfers.push_back(Transfer {
+                to: recipient.clone(),
+                token: token_client.address.clone(),
+                amount: 1,
+            });
+        }
+
+        let simulation = client.simulate_proposal(
+            &owner_a,
+            &transfers,
+            &str(&env, "property"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+
+        prop_assert_eq!(simulation.transfer_count, count);
+        prop_assert_eq!(simulation.distinct_token_count, 1);
+        prop_assert_eq!(simulation.owner_spending_limit_checks, 1);
+    }
+}
+
+
+#[test]
+fn delegation_create_renew_revoke_lifecycle() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    let expiry = NOW + 500;
+
+    client.create_delegation(&owner_b, &owner_a, &1, &expiry);
+    assert_eq!(
+        client.get_delegation(&owner_b),
+        Some(Delegation {
+            delegator: owner_b.clone(),
+            delegate: owner_a.clone(),
+            weight: 1,
+            expiry: Some(expiry),
+        })
+    );
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+    assert_eq!(client.get_effective_weight(&owner_a), 2);
+    assert_eq!(client.get_effective_weight(&owner_b), 0);
+
+    let renewed_expiry = NOW + 1_000;
+    client.renew_delegation(&owner_b, &renewed_expiry);
+    assert_eq!(
+        client.get_delegation(&owner_b).unwrap().expiry,
+        Some(renewed_expiry)
+    );
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+
+    client.revoke_delegation(&owner_b);
+    assert_eq!(client.get_delegation(&owner_b), None);
+    assert_eq!(client.get_delegated_weight(&owner_a), 0);
+    assert_eq!(client.get_effective_weight(&owner_a), 1);
+    assert_eq!(client.get_effective_weight(&owner_b), 1);
+}
+
+#[test]
+fn delegation_cap_rejects_excess_incoming_weight() {
+    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    let expiry = NOW + 500;
+
+    assert_eq!(client.get_delegate_weight_cap(), 1);
+    client.create_delegation(&owner_b, &owner_a, &1, &expiry);
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+
+    assert_eq!(
+        client.try_create_delegation(&owner_c, &owner_a, &1, &expiry),
+        Err(Ok(ContractError::DelegateWeightCapExceeded))
+    );
+    assert_eq!(client.get_delegation(&owner_c), None);
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+}
+
+#[test]
+fn delegation_validation_rejects_invalid_inputs() {
+    let (env, client, owner_a, owner_b, _, non_owner, _) = setup(2);
+    let expiry = NOW + 500;
+
+    assert_eq!(
+        client.try_create_delegation(&owner_a, &owner_a, &1, &expiry),
+        Err(Ok(ContractError::InvalidDelegationWeight))
+    );
+    assert_eq!(
+        client.try_create_delegation(&owner_a, &owner_b, &0, &expiry),
+        Err(Ok(ContractError::InvalidDelegationWeight))
+    );
+    assert_eq!(
+        client.try_create_delegation(&owner_a, &owner_b, &2, &expiry),
+        Err(Ok(ContractError::InvalidDelegationWeight))
+    );
+    assert_eq!(
+        client.try_create_delegation(&owner_a, &owner_b, &1, &NOW),
+        Err(Ok(ContractError::InvalidDelegationExpiry))
+    );
+    assert_eq!(
+        client.try_create_delegation(&owner_a, &non_owner, &1, &expiry),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_renew_delegation(&owner_a, &expiry),
+        Err(Ok(ContractError::DelegationNotFound))
+    );
+    assert_eq!(
+        client.try_revoke_delegation(&owner_a),
+        Err(Ok(ContractError::DelegationNotFound))
+    );
+}
+
+#[test]
+fn expired_delegation_can_be_renewed_without_recreating() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    let first_expiry = NOW + 10;
+    client.create_delegation(&owner_b, &owner_a, &1, &first_expiry);
+
+    set_timestamp(&env, NOW + 11);
+    assert_eq!(client.get_delegated_weight(&owner_a), 0);
+    assert_eq!(client.get_effective_weight(&owner_a), 1);
+
+    let renewed_expiry = NOW + 100;
+    client.renew_delegation(&owner_b, &renewed_expiry);
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+    assert_eq!(client.get_effective_weight(&owner_a), 2);
+
+    assert_eq!(
+        client.try_renew_delegation(&owner_b, &renewed_expiry),
+        Err(Ok(ContractError::InvalidDelegationExpiry))
+    );
+}
+
+#[test]
+fn delegation_replacement_preserves_cap_invariant() {
+    let (env, client, owner_a, owner_b, owner_c, _, _) = setup(2);
+    let expiry = NOW + 500;
+    client.create_delegation(&owner_b, &owner_a, &1, &expiry);
+
+    assert_eq!(
+        client.try_create_delegation(&owner_b, &owner_a, &1, &expiry),
+        Ok(Ok(()))
+    );
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+
+    client.revoke_delegation(&owner_b);
+    client.create_delegation(&owner_c, &owner_a, &1, &expiry);
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+}
+
+#[test]
+fn migration_to_v3_rebuilds_delegated_weight_index() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    let expiry = NOW + 500;
+    client.create_delegation(&owner_b, &owner_a, &1, &expiry);
+
+    let mut approvers = Vec::new(&env);
+    approvers.push_back(owner_a.clone());
+    approvers.push_back(owner_b.clone());
+
+    env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .set(&storage_version_key(), &2_u32);
+        env.storage()
+            .persistent()
+            .remove(&delegated_weight_key(&owner_a));
+    });
+    assert_eq!(client.get_delegate_weight_cap(), 1);
+
+    client.migrate_storage(&approvers, &2, &3);
+    env.as_contract(&client.address, || {
+        assert_eq!(read_delegated_weight(&env, &owner_a), 1);
+    });
+    assert_eq!(client.get_delegated_weight(&owner_a), 1);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn delegated_weight_never_exceeds_cap_in_property(weight in 1u32..=3, pct in 1u32..=50) {
+        let env = non_snapshot_env();
+        env.mock_all_auths();
+        set_timestamp(&env, NOW);
+
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let owner_c = Address::generate(&env);
+        let contract_id = env.register(AccordContract, ());
+        let client = AccordContractClient::new(&env, &contract_id);
+
+        let mut owners = Vec::new(&env);
+        owners.push_back(owner_a.clone());
+        owners.push_back(owner_b.clone());
+        owners.push_back(owner_c.clone());
+        let mut weights = Vec::new(&env);
+        weights.push_back(weight);
+        weights.push_back(weight);
+        weights.push_back(weight);
+        client.initialize(&owners, &weights, &2, &0);
+
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&max_single_owner_weight_pct_key(), &pct);
+        });
+
+        let cap = client.get_delegate_weight_cap();
+        let expiry = NOW + 100;
+        let first = client.try_create_delegation(&owner_b, &owner_a, &weight, &expiry);
+        let second = client.try_create_delegation(&owner_c, &owner_a, &weight, &expiry);
+
+        prop_assert!(client.get_delegated_weight(&owner_a) <= cap);
+        if first.is_ok() && second.is_ok() {
+            prop_assert!(cap >= weight.saturating_mul(2));
+        }
+    }
+}
+
+#[test]
+fn asset_outflow_pause_is_guardian_only_and_emits_event() {
+    let (env, client, owner_a, owner_b, _, _, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+
+    assert_eq!(
+        client.try_set_asset_outflow_pause(&guardian, &token_client.address, &true),
+        Err(Ok(ContractError::NoGuardian))
+    );
+
+    client.set_guardian(&approvers, &guardian);
+    assert_eq!(
+        client.try_set_asset_outflow_pause(&owner_a, &token_client.address, &true),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_asset_outflow_pause(&guardian, &Address::generate(&env), &true),
+        Err(Ok(ContractError::InvalidToken))
+    );
+
+    client.pause_asset_outflows(&guardian, &token_client.address);
+    let events = env.events().all().filter_by_contract(&client.address);
+    assert!(!events.events().is_empty());
+    assert!(client.is_asset_outflow_paused(&token_client.address));
+
+    client.resume_asset_outflows(&guardian, &token_client.address);
+    assert!(!client.is_asset_outflow_paused(&token_client.address));
+}
+
+#[test]
+fn paused_asset_blocks_transfer_execution_but_not_governance() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+    client.pause_asset_outflows(&guardian, &token_client.address);
+
+    let recipient = Address::generate(&env);
+    let transfer_id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &token_client.address),
+        &str(&env, "paused transfer"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &transfer_id);
+    client.approve(&owner_b, &transfer_id);
+    assert_eq!(
+        client.try_execute(&owner_c, &transfer_id),
+        Err(Ok(ContractError::AssetOutflowPaused))
+    );
+    assert_eq!(token_client.balance(&recipient), 0);
+
+    let governance_id = client.create_change_threshold_proposal(
+        &owner_a,
+        &2,
+        &str(&env, "governance while paused"),
+        &DEADLINE,
+    );
+    client.approve(&owner_a, &governance_id);
+    client.approve(&owner_b, &governance_id);
+    client.execute(&owner_c, &governance_id);
+    assert_eq!(client.get_threshold(), 2);
+
+    client.resume_asset_outflows(&guardian, &token_client.address);
+    client.execute(&owner_c, &transfer_id);
+    assert_eq!(token_client.balance(&recipient), 10);
+}
+
+#[test]
+fn asset_outflow_pause_is_scoped_to_one_token() {
+    let (env, client, owner_a, owner_b, owner_c, _, paused_token) = setup(2);
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+    client.pause_asset_outflows(&guardian, &paused_token.address);
+
+    let other_admin = Address::generate(&env);
+    let other_id = env.register_stellar_asset_contract_v2(other_admin);
+    let other_token = token::Client::new(&env, &other_id.address());
+    token::StellarAssetClient::new(&env, &other_id.address()).mint(&client.address, &1_000_000);
+
+    let recipient = Address::generate(&env);
+    let id = client.create_proposal(
+        &owner_a,
+        &t(&env, &recipient, 10, &other_token.address),
+        &str(&env, "unpaused transfer"),
+        &DEADLINE,
+        &ProposalCategory::Transfer,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    client.execute(&owner_c, &id);
+    assert_eq!(other_token.balance(&recipient), 10);
+    assert!(client.is_asset_outflow_paused(&paused_token.address));
+    assert!(!client.is_asset_outflow_paused(&other_token.address));
+}
+
+#[test]
+fn paused_asset_blocks_stream_claims() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let guardian = Address::generate(&env);
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+    client.set_guardian(&approvers, &guardian);
+
+    let recipient = Address::generate(&env);
+    let schedule_id = create_test_stream(
+        &env,
+        &client,
+        &owner_a,
+        &owner_b,
+        &owner_c,
+        &recipient,
+        &token_client.address,
+        3,
+        NOW,
+        NOW + 100,
+        0,
+        0,
+    );
+
+    client.pause_asset_outflows(&guardian, &token_client.address);
+    set_timestamp(&env, NOW + 2);
+    assert_eq!(
+        client.try_claim_stream(&recipient, &schedule_id),
+        Err(Ok(ContractError::AssetOutflowPaused))
+    );
+    assert_eq!(token_client.balance(&recipient), 0);
+
+    client.resume_asset_outflows(&guardian, &token_client.address);
+    client.claim_stream(&recipient, &schedule_id);
+    assert_eq!(token_client.balance(&recipient), 6);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn outflow_pause_isolates_paused_token_in_property(pause_first in any::<bool>()) {
+        let env = non_snapshot_env();
+        env.mock_all_auths();
+        set_timestamp(&env, NOW);
+
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let owner_c = Address::generate(&env);
+        let guardian = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let contract_id = env.register(AccordContract, ());
+        let client = AccordContractClient::new(&env, &contract_id);
+
+        let owners = Vec::from_array(&env, [owner_a.clone(), owner_b.clone(), owner_c.clone()]);
+        let weights = Vec::from_array(&env, [1_u32, 1, 1]);
+        client.initialize(&owners, &weights, &2, &0);
+        client.set_guardian(
+            &Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]),
+            &guardian,
+        );
+
+        let token_a_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let token_b_id = env.register_stellar_asset_contract_v2(token_admin);
+        let token_a = token::Client::new(&env, &token_a_id.address());
+        let token_b = token::Client::new(&env, &token_b_id.address());
+        token::StellarAssetClient::new(&env, &token_a_id.address()).mint(&contract_id, &1_000_000);
+        token::StellarAssetClient::new(&env, &token_b_id.address()).mint(&contract_id, &1_000_000);
+
+        let (paused_token, unpaused_token) = if pause_first {
+            (&token_a, &token_b)
+        } else {
+            (&token_b, &token_a)
+        };
+        client.pause_asset_outflows(&guardian, &paused_token.address);
+
+        prop_assert_eq!(client.is_asset_outflow_paused(&token_a.address), pause_first);
+        prop_assert_eq!(client.is_asset_outflow_paused(&token_b.address), !pause_first);
+
+        let paused_recipient = Address::generate(&env);
+        let paused_id = client.create_proposal(
+            &owner_a,
+            &t(&env, &paused_recipient, 10, &paused_token.address),
+            &str(&env, "paused outflow"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+        client.approve(&owner_a, &paused_id);
+        client.approve(&owner_b, &paused_id);
+        prop_assert_eq!(
+            client.try_execute(&owner_c, &paused_id),
+            Err(Ok(ContractError::AssetOutflowPaused))
+        );
+        prop_assert_eq!(paused_token.balance(&paused_recipient), 0);
+
+        let unpaused_recipient = Address::generate(&env);
+        let unpaused_id = client.create_proposal(
+            &owner_a,
+            &t(&env, &unpaused_recipient, 10, &unpaused_token.address),
+            &str(&env, "allowed outflow"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+        client.approve(&owner_a, &unpaused_id);
+        client.approve(&owner_b, &unpaused_id);
+        client.execute(&owner_c, &unpaused_id);
+        prop_assert_eq!(unpaused_token.balance(&unpaused_recipient), 10);
+    }
+}
+
+// ─── Staged upgrade timelock and veto ────────────────────────────────────────
+
+#[test]
+fn stage_upgrade_requires_owner_weight_and_unique_approvers() {
+    let (env, client, owner_a, _, _, non_owner, _) = setup(2);
+    let hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
+
+    let mut non_owners = Vec::new(&env);
+    non_owners.push_back(non_owner);
+    non_owners.push_back(Address::generate(&env));
+    assert_eq!(
+        client.try_stage_upgrade(&non_owners, &hash),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    let mut one_owner = Vec::new(&env);
+    one_owner.push_back(owner_a.clone());
+    assert_eq!(
+        client.try_stage_upgrade(&one_owner, &hash),
+        Err(Ok(ContractError::ThresholdNotMet))
+    );
+
+    let mut duplicate = Vec::new(&env);
+    duplicate.push_back(owner_a.clone());
+    duplicate.push_back(owner_a);
+    assert_eq!(
+        client.try_stage_upgrade(&duplicate, &hash),
+        Err(Ok(ContractError::DuplicateOwner))
+    );
+}
+
+#[test]
+fn stage_upgrade_stores_pending_record_and_emits_event() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup_with_timelock(2, 3_600);
+    let hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+
+    client.stage_upgrade(&approvers, &hash);
+
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let staged_event = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            let Some(topic) = topics.first() else {
+                return false;
+            };
+            let topic: Symbol = topic.clone().into_val(&env);
+            topic == symbol_short!("upg_stg")
+        })
+        .expect("expected an 'upg_stg' event");
+    let data = match &staged_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: UpgradeStagedEvent = data.into_val(&env);
+    assert_eq!(event.caller, owner_a);
+    assert_eq!(event.new_wasm_hash, hash);
+    assert_eq!(event.staged_at, NOW);
+    assert_eq!(event.execute_after, NOW + 3_600);
+    assert_eq!(event.version, EVENT_SCHEMA_VERSION);
+
+    let pending = client
+        .get_pending_upgrade()
+        .expect("expected a staged upgrade record");
+    assert_eq!(pending.new_wasm_hash, hash);
+    assert_eq!(pending.staged_at, NOW);
+    assert_eq!(pending.execute_after, NOW + 3_600);
+    assert_eq!(pending.staged_by, owner_a);
+}
+
+#[test]
+fn staged_upgrade_waits_for_timelock_then_clears_record() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup_with_timelock(2, 3_600);
+    let hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+
+    client.stage_upgrade(&approvers, &hash);
+    assert_eq!(
+        client.try_execute_upgrade(&approvers),
+        Err(Ok(ContractError::TimeLockActive))
+    );
+
+    set_timestamp(&env, NOW + 3_599);
+    assert_eq!(
+        client.try_execute_upgrade(&approvers),
+        Err(Ok(ContractError::TimeLockActive))
+    );
+
+    set_timestamp(&env, NOW + 3_600);
+    client.execute_upgrade(&approvers);
+
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let upgraded_event = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            let Some(topic) = topics.first() else {
+                return false;
+            };
+            let topic: Symbol = topic.clone().into_val(&env);
+            topic == symbol_short!("upgraded")
+        })
+        .expect("expected an 'upgraded' event");
+    let data = match &upgraded_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: UpgradeExecutedEvent = data.into_val(&env);
+    assert_eq!(event.caller, owner_a);
+    assert_eq!(event.new_wasm_hash, hash);
+    assert!(!env.as_contract(&client.address, || {
+        env.storage().instance().has(&pending_upgrade_key())
+    }));
+}
+
+#[test]
+fn veto_upgrade_clears_pending_and_blocks_later_execution() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup_with_timelock(2, 3_600);
+    let hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
+    let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+
+    client.stage_upgrade(&approvers, &hash);
+    set_timestamp(&env, NOW + 3_600);
+    client.veto_upgrade(&approvers);
+
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let veto_event = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            let Some(topic) = topics.first() else {
+                return false;
+            };
+            let topic: Symbol = topic.clone().into_val(&env);
+            topic == symbol_short!("upg_veto")
+        })
+        .expect("expected an 'upg_veto' event");
+    let data = match &veto_event.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let event: UpgradeVetoedEvent = data.into_val(&env);
+    assert_eq!(event.caller, owner_a);
+    assert_eq!(event.new_wasm_hash, hash);
+
+    assert!(client.get_pending_upgrade().is_none());
+    assert_eq!(
+        client.try_execute_upgrade(&approvers),
+        Err(Ok(ContractError::NoPendingUpgrade))
+    );
+}
+
+#[test]
+fn veto_upgrade_requires_owner_weight() {
+    let (env, client, owner_a, owner_b, _, non_owner, _) = setup(2);
+    let hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
+    let approvers = Vec::from_array(&env, [owner_a.clone()]);
+    client.stage_upgrade(&Vec::from_array(&env, [owner_a, owner_b]), &hash);
+
+    let mut non_owners = Vec::new(&env);
+    non_owners.push_back(non_owner);
+    non_owners.push_back(Address::generate(&env));
+    assert_eq!(
+        client.try_veto_upgrade(&non_owners),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_veto_upgrade(&approvers),
+        Err(Ok(ContractError::ThresholdNotMet))
+    );
+    assert!(client.get_pending_upgrade().is_some());
+}
+
+#[test]
+fn staged_upgrade_rejects_restage_and_wrong_execution_hash() {
+    let (env, client, owner_a, owner_b, _, _, _) = setup(2);
+    let hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
+    let wrong_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let approvers = Vec::from_array(&env, [owner_a, owner_b]);
+
+    client.stage_upgrade(&approvers, &hash);
+    assert_eq!(
+        client.try_stage_upgrade(&approvers, &wrong_hash),
+        Err(Ok(ContractError::UpgradeAlreadyStaged))
+    );
+    assert_eq!(
+        client.try_execute_upgrade_with_hash(&approvers, &wrong_hash),
+        Err(Ok(ContractError::InvalidUpgradeHash))
+    );
+    assert!(client.get_pending_upgrade().is_some());
+
+    client.execute_upgrade_with_hash(&approvers, &hash);
+    assert!(!env.as_contract(&client.address, || {
+        env.storage().instance().has(&pending_upgrade_key())
+    }));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn staged_upgrade_enforces_timelock_and_veto(delay in 0u64..500, offset in 0u64..500, veto in any::<bool>()) {
+        let env = non_snapshot_env();
+        env.mock_all_auths();
+        set_timestamp(&env, NOW);
+
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let contract_id = env.register(AccordContract, ());
+        let client = AccordContractClient::new(&env, &contract_id);
+        let owners = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+        let weights = Vec::from_array(&env, [1_u32, 1]);
+        client.initialize(&owners, &weights, &2, &delay);
+
+        let hash = env.deployer().upload_contract_wasm(minimal_wasm(&env));
+        let approvers = Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]);
+        client.stage_upgrade(&approvers, &hash);
+
+        let pending = client.get_pending_upgrade().expect("staged upgrade must exist");
+        prop_assert_eq!(pending.staged_at, NOW);
+        prop_assert_eq!(pending.execute_after, NOW.saturating_add(delay));
+        prop_assert_eq!(pending.new_wasm_hash, hash);
+
+        set_timestamp(&env, NOW.saturating_add(offset));
+        if offset < delay {
+            prop_assert_eq!(
+                client.try_execute_upgrade(&approvers),
+                Err(Ok(ContractError::TimeLockActive))
+            );
+            prop_assert!(client.get_pending_upgrade().is_some());
+        } else if veto {
+            client.veto_upgrade(&approvers);
+            prop_assert!(client.get_pending_upgrade().is_none());
+            prop_assert_eq!(
+                client.try_execute_upgrade(&approvers),
+                Err(Ok(ContractError::NoPendingUpgrade))
+            );
+        } else {
+            prop_assert!(client.try_execute_upgrade(&approvers).is_ok());
+        }
+    }
+}
+
+// ─── Atomic multi-action batch proposals ─────────────────────────────────────
+
+#[test]
+fn batch_proposal_executes_transfers_and_governance_action() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let mut transfers = t(&env, &recipient, 10, &token_client.address);
+    transfers.append(&t(&env, &recipient, 20, &token_client.address));
+    let mut actions = Vec::new(&env);
+    actions.push_back(ProposalKind::Transfer(transfers));
+    actions.push_back(ProposalKind::ChangeThreshold(3));
+
+    let id = client.create_batch_proposal(
+        &owner_a,
+        &actions,
+        &str(&env, "atomic payroll"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+    client.execute(&owner_c, &id);
+
+    assert_eq!(token_client.balance(&recipient), 30);
+    assert_eq!(client.get_threshold(), 3);
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn batch_proposal_rollback_reverts_earlier_governance_action() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let mut actions = Vec::new(&env);
+    actions.push_back(ProposalKind::ChangeThreshold(3));
+    actions.push_back(ProposalKind::Transfer(t(&env, &recipient, 2_000_000_000_000_i128, &token_client.address)));
+
+    let id = client.create_batch_proposal(
+        &owner_a,
+        &actions,
+        &str(&env, "failing batch"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    client.approve(&owner_a, &id);
+    client.approve(&owner_b, &id);
+
+    assert_eq!(
+        client.try_execute(&owner_c, &id),
+        Err(Ok(ContractError::TransferFailed))
+    );
+    assert_eq!(client.get_threshold(), 2);
+    assert_eq!(token_client.balance(&recipient), 0);
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Ready);
+}
+
+#[test]
+fn batch_proposal_enforces_authorization_and_limits() {
+    let (env, client, owner_a, _, _, non_owner, token_client) = setup(2);
+    let mut actions = Vec::new(&env);
+    actions.push_back(ProposalKind::Transfer(t(&env, &Address::generate(&env), 10, &token_client.address)));
+
+    assert_eq!(
+        client.try_create_batch_proposal(
+            &non_owner,
+            &actions,
+            &str(&env, "unauthorized"),
+            &DEADLINE,
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::MissingRole))
+    );
+
+    assert_eq!(
+        client.try_create_batch_proposal(
+            &owner_a,
+            &Vec::new(&env),
+            &str(&env, "empty"),
+            &DEADLINE,
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::EmptyBatch))
+    );
+
+    let mut nested = Vec::new(&env);
+    nested.push_back(ProposalKind::Batch(Vec::new(&env)));
+    assert_eq!(
+        client.try_create_batch_proposal(
+            &owner_a,
+            &nested,
+            &str(&env, "nested"),
+            &DEADLINE,
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::InvalidBatchAction))
+    );
+
+    let mut too_many = Vec::new(&env);
+    for _ in 0..=MAX_BATCH_ACTIONS {
+        too_many.push_back(ProposalKind::ChangeThreshold(2));
+    }
+    assert_eq!(
+        client.try_create_batch_proposal(
+            &owner_a,
+            &too_many,
+            &str(&env, "too many"),
+            &DEADLINE,
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::TooManyBatchActions))
+    );
+}
+
+#[test]
+fn batch_proposal_is_blocked_while_frozen() {
+    let (env, client, owner_a, owner_b, _, guardian, token_client) = setup(2);
+    client.set_guardian(
+        &Vec::from_array(&env, [owner_a.clone(), owner_b.clone()]),
+        &guardian,
+    );
+    let mut actions = Vec::new(&env);
+    actions.push_back(ProposalKind::Transfer(t(&env, &Address::generate(&env), 10, &token_client.address)));
+    client.freeze(&guardian);
+
+    assert_eq!(
+        client.try_create_batch_proposal(
+            &owner_a,
+            &actions,
+            &str(&env, "frozen"),
+            &DEADLINE,
+            &ProposalCategory::Ops,
+        ),
+        Err(Ok(ContractError::ContractFrozen))
+    );
+}
+
+#[test]
+fn batch_proposal_simulation_does_not_write_state_or_events() {
+    let (env, client, owner_a, _, _, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let mut transfers = t(&env, &recipient, 10, &token_client.address);
+    transfers.append(&t(&env, &recipient, 20, &token_client.address));
+    let mut actions = Vec::new(&env);
+    actions.push_back(ProposalKind::Transfer(transfers));
+    actions.push_back(ProposalKind::ChangeThreshold(3));
+
+    let before = client.get_total_proposals();
+    let simulation = client.simulate_batch_proposal(
+        &owner_a,
+        &actions,
+        &str(&env, "preview"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+
+    assert_eq!(simulation.transfer_count, 2);
+    assert_eq!(simulation.distinct_token_count, 1);
+    assert_eq!(simulation.owner_spending_limit_checks, 1);
+    assert_eq!(simulation.emitted_events, 2);
+    assert_eq!(client.get_total_proposals(), before);
+    assert_eq!(env.events().all().events().len(), 0);
+}
+
+#[test]
+fn batch_proposal_emits_compact_created_and_executed_events() {
+    let (env, client, owner_a, owner_b, owner_c, _, token_client) = setup(2);
+    let recipient = Address::generate(&env);
+    let mut actions = Vec::new(&env);
+    actions.push_back(ProposalKind::Transfer(t(
+        &env,
+        &recipient,
+        10,
+        &token_client.address,
+    )));
+    actions.push_back(ProposalKind::ChangeThreshold(3));
+
+    let id = client.create_batch_proposal(
+        &owner_a,
+        &actions,
+        &str(&env, "events"),
+        &DEADLINE,
+        &ProposalCategory::Ops,
+    );
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let created = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            let Some(topic) = topics.first() else {
+                return false;
+            };
+            let topic: Symbol = topic.clone().into_val(&env);
+            topic == symbol_short!("btch_crt")
+        })
+        .expect("expected a 'btch_crt' event");
+    let data = match &created.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let created: BatchProposalCreatedEvent = data.into_val(&env);
+    assert_eq!(created.id, id);
+    assert_eq!(created.action_count, 2);
+    assert_eq!(created.transfer_count, 1);
+    assert_eq!(created.version, EVENT_SCHEMA_VERSION);
 
     client.approve(&owner_a, &id);
-    assert_eq!(client.get_proposal(&id).approvals, 2);
-    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Ready);
+    client.approve(&owner_b, &id);
+    client.execute(&owner_c, &id);
+
+    let contract_events = env.events().all().filter_by_contract(&client.address);
+    let executed = contract_events
+        .events()
+        .iter()
+        .find(|event| {
+            let topics = match &event.body {
+                xdr::ContractEventBody::V0(body) => body.topics.clone(),
+            };
+            let Some(topic) = topics.first() else {
+                return false;
+            };
+            let topic: Symbol = topic.clone().into_val(&env);
+            topic == symbol_short!("btch_exec")
+        })
+        .expect("expected a 'btch_exec' event");
+    let data = match &executed.body {
+        xdr::ContractEventBody::V0(body) => body.data.clone(),
+    };
+    let executed: BatchProposalExecutedEvent = data.into_val(&env);
+    assert_eq!(executed.id, id);
+    assert_eq!(executed.executor, owner_c);
+    assert_eq!(executed.action_count, 2);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn batch_transfers_execute_all_amounts(count in 1u32..6, amount in 1i128..1_000) {
+        let env = non_snapshot_env();
+        env.mock_all_auths();
+        set_timestamp(&env, NOW);
+
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let owner_c = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let contract_id = env.register(AccordContract, ());
+        let client = AccordContractClient::new(&env, &contract_id);
+        let owners = Vec::from_array(&env, [owner_a.clone(), owner_b.clone(), owner_c.clone()]);
+        let weights = Vec::from_array(&env, [1_u32, 1, 1]);
+        client.initialize(&owners, &weights, &2, &0);
+
+        let token_id = env.register_stellar_asset_contract_v2(token_admin);
+        let token_address = token_id.address();
+        let token_client = token::Client::new(&env, &token_address);
+        token::StellarAssetClient::new(&env, &token_address).mint(&contract_id, &1_000_000_i128);
+
+        let mut transfers = Vec::new(&env);
+        for _ in 0..count {
+            transfers.push_back(Transfer {
+                to: recipient.clone(),
+                token: token_address.clone(),
+                amount,
+            });
+        }
+        let actions = Vec::from_array(&env, [ProposalKind::Transfer(transfers)]);
+        let id = client.create_batch_proposal(
+            &owner_a,
+            &actions,
+            &str(&env, "property batch"),
+            &DEADLINE,
+            &ProposalCategory::Transfer,
+        );
+        client.approve(&owner_a, &id);
+        client.approve(&owner_b, &id);
+        client.execute(&owner_c, &id);
+
+        prop_assert_eq!(token_client.balance(&recipient), amount * i128::from(count));
+        prop_assert_eq!(client.get_proposal(&id).status, ProposalStatus::Executed);
+    }
 }

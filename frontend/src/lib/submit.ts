@@ -6,9 +6,15 @@ import {
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
-import type { Proposal, ProposalCategory, ProposalStatus } from "../types/accord";
-import { stroopsToDisplay, formatDeadline, shortenAddr } from "./soroban";
+import type { Proposal, ProposalCategory, ProposalStatus, Role } from "../types/accord";
+import {
+  contractErrorMessage,
+  stroopsToDisplay,
+  formatDeadline,
+  shortenAddr,
+} from "./soroban";
 import { signTx } from "./wallet";
+import { getActiveContractId } from "./activeContract";
 
 const RPC_URL = import.meta.env.VITE_SOROBAN_RPC_URL as string;
 const CONTRACT_ID = import.meta.env.VITE_CONTRACT_ADDRESS as string;
@@ -18,51 +24,163 @@ const SIM_SOURCE = import.meta.env.VITE_SIM_SOURCE as string;
 
 const server = new rpc.Server(RPC_URL);
 
+const inFlightSubmissions = new Map<string, Promise<void>>();
+
+export function getSubmissionKey(
+  callerAddress: string,
+  fn: string,
+  args: xdr.ScVal[] = []
+): string {
+  try {
+    const serializedArgs = args
+      .map((arg) => (typeof arg?.toXDR === "function" ? arg.toXDR("base64") : String(arg)))
+      .join(":");
+    return `${callerAddress}:${fn}:${serializedArgs}`;
+  } catch {
+    return `${callerAddress}:${fn}`;
+  }
+}
+
+export function isSubmissionInFlight(
+  callerAddress: string,
+  fn: string,
+  args: xdr.ScVal[] = []
+): boolean {
+  return inFlightSubmissions.has(getSubmissionKey(callerAddress, fn, args));
+}
+
+async function submitTransaction(
+  callerAddress: string,
+  fn: string,
+  args: xdr.ScVal[],
+  contractId: string = CONTRACT_ID,
+): Promise<void> {
+  const key = `${getSubmissionKey(callerAddress, fn, args)}:${contractId}`;
+  if (inFlightSubmissions.has(key)) {
+    return inFlightSubmissions.get(key)!;
+  }
+
+  const execution = (async () => {
+    const account = await server.getAccount(callerAddress);
+    const contract = new Contract(getActiveContractId());
+
+    const tx = new TransactionBuilder(account, {
+      fee: "100000",
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(contract.call(fn, ...args))
+      .setTimeout(30)
+      .build();
+
+    const sim = await server.simulateTransaction(tx);
+    if (!rpc.Api.isSimulationSuccess(sim)) {
+      const err = sim as rpc.Api.SimulateTransactionErrorResponse;
+      throw new Error(`Simulation failed: ${err.error ?? "unknown"}`);
+    }
+
+    const assembled = rpc.assembleTransaction(tx, sim).build();
+    const signed = await signTx(assembled.toXDR());
+    if (!signed.ok) throw new Error(signed.error);
+
+    const sent = await server.sendTransaction(
+      TransactionBuilder.fromXDR(signed.value, NETWORK_PASSPHRASE)
+    );
+
+    if (sent.status === "ERROR") {
+      throw new Error(`Submit failed: ${JSON.stringify(sent.errorResult)}`);
+    }
+
+    const hash = sent.hash;
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      try {
+        const res = await server.getTransaction(hash);
+        if (res.status === "SUCCESS") return;
+        if (res.status === "FAILED") {
+          throw new Error("Transaction failed on-chain");
+        }
+      } catch (pollErr: unknown) {
+        if (pollErr instanceof Error && pollErr.message === "Transaction failed on-chain") {
+          throw pollErr;
+        }
+      }
+    }
+    throw new Error("Transaction not confirmed within 30s");
+  })();
+
+  inFlightSubmissions.set(key, execution);
+  try {
+    await execution;
+  } finally {
+    inFlightSubmissions.delete(key);
+  }
+}
+
+const FALLBACK_SUBMISSION_ERROR =
+  "Something went wrong while processing the transaction. Please try again.";
+const NETWORK_SUBMISSION_ERROR =
+  "Unable to connect to the network. Check your connection and try again.";
+const REJECTION_SUBMISSION_ERROR =
+  "Transaction was rejected in your wallet.";
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return "";
+}
+
+function isWalletRejection(error: unknown): boolean {
+  return /reject|denied|cancelled|canceled|declined/i.test(errorText(error));
+}
+
+function isNetworkSubmissionError(error: unknown): boolean {
+  return /network|offline|fetch|timeout|timed out|connection|socket|503|502|504/i.test(
+    errorText(error),
+  );
+}
+
+export function mapSubmissionError(error: unknown): string {
+  if (isWalletRejection(error)) return REJECTION_SUBMISSION_ERROR;
+
+  const raw = errorText(error);
+  const contractMessage = contractErrorMessage(raw);
+  if (contractMessage !== FALLBACK_SUBMISSION_ERROR) return contractMessage;
+  if (isNetworkSubmissionError(error)) return NETWORK_SUBMISSION_ERROR;
+  if (/transaction failed on-chain/i.test(raw)) {
+    return "The transaction failed on-chain. Please review the proposal and try again.";
+  }
+  return FALLBACK_SUBMISSION_ERROR;
+}
+
+export async function withSubmissionRetry<T>(
+  operation: () => Promise<T>,
+  options: { maxAttempts?: number; delayMs?: number } = {},
+): Promise<T> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+  const delayMs = Math.max(0, options.delayMs ?? 1000);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isNetworkSubmissionError(error) || attempt === maxAttempts) {
+        throw new Error(mapSubmissionError(error));
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs * 2 ** (attempt - 1)));
+    }
+  }
+
+  throw new Error(FALLBACK_SUBMISSION_ERROR);
+}
+
 async function buildAndSubmit(
   callerAddress: string,
   fn: string,
-  args: xdr.ScVal[]
+  args: xdr.ScVal[],
+  contractId: string = CONTRACT_ID,
 ): Promise<void> {
-  const account = await server.getAccount(callerAddress);
-  const contract = new Contract(CONTRACT_ID);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
-    networkPassphrase: NETWORK_PASSPHRASE,
-  })
-    .addOperation(contract.call(fn, ...args))
-    .setTimeout(30)
-    .build();
-
-  const sim = await server.simulateTransaction(tx);
-  if (!rpc.Api.isSimulationSuccess(sim)) {
-    const err = sim as rpc.Api.SimulateTransactionErrorResponse;
-    throw new Error(`Simulation failed: ${err.error ?? "unknown"}`);
-  }
-
-  const assembled = rpc.assembleTransaction(tx, sim).build();
-  const signed = await signTx(assembled.toXDR());
-  if (!signed.ok) throw new Error(signed.error);
-
-  const sent = await server.sendTransaction(
-    TransactionBuilder.fromXDR(signed.value, NETWORK_PASSPHRASE)
-  );
-
-  if (sent.status === "ERROR") {
-    throw new Error(`Submit failed: ${JSON.stringify(sent.errorResult)}`);
-  }
-
-  const hash = sent.hash;
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    const res = await server.getTransaction(hash);
-    if (res.status === "SUCCESS") return;
-    if (res.status === "FAILED") {
-      throw new Error("Transaction failed on-chain");
-    }
-  }
-  throw new Error("Transaction not confirmed within 30s");
+  return withSubmissionRetry(() => submitTransaction(callerAddress, fn, args, contractId));
 }
 
 async function simulateOnly(
@@ -71,7 +189,7 @@ async function simulateOnly(
   args: xdr.ScVal[]
 ): Promise<number> {
   const account = await server.getAccount(callerAddress);
-  const contract = new Contract(CONTRACT_ID);
+  const contract = new Contract(getActiveContractId());
 
   const tx = new TransactionBuilder(account, {
     fee: "100000",
@@ -98,7 +216,7 @@ async function simulateView(
   args: xdr.ScVal[] = []
 ): Promise<xdr.ScVal> {
   const account = await server.getAccount(SIM_SOURCE);
-  const contract = new Contract(CONTRACT_ID);
+  const contract = new Contract(getActiveContractId());
   const tx = new TransactionBuilder(account, {
     fee: "100",
     networkPassphrase: NETWORK_PASSPHRASE,
@@ -213,6 +331,23 @@ function proposalCategoryScVal(category: ProposalCategory): xdr.ScVal {
   return xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(category)]);
 }
 
+function transferScVal(to: string, tokenAddress: string, amount: bigint): xdr.ScVal {
+  return xdr.ScVal.scvMap([
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol("amount"),
+      val: nativeToScVal(amount, { type: "i128" }),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol("to"),
+      val: nativeToScVal(to, { type: "address" }),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol("token"),
+      val: nativeToScVal(tokenAddress, { type: "address" }),
+    }),
+  ]);
+}
+
 function optionalU64ScVal(value: bigint | null): xdr.ScVal {
   return value === null ? xdr.ScVal.scvVoid() : nativeToScVal(value, { type: "u64" });
 }
@@ -310,7 +445,7 @@ export async function getContractEvents(fromLedger: number): Promise<number> {
       filters: [
         {
           type: "contract",
-          contractIds: [CONTRACT_ID],
+          contractIds: [getActiveContractId()],
         },
       ],
       limit: 100,
@@ -342,32 +477,70 @@ export async function getApprovers(proposalId: number): Promise<string[]> {
 
 export async function approveProposal(
   callerAddress: string,
-  proposalId: number
+  proposalId: number,
+  contractId?: string,
 ): Promise<void> {
   await buildAndSubmit(callerAddress, "approve", [
     nativeToScVal(callerAddress, { type: "address" }),
     nativeToScVal(BigInt(proposalId), { type: "u64" }),
-  ]);
+  ], contractId);
 }
 
 export async function executeProposal(
   callerAddress: string,
-  proposalId: number
+  proposalId: number,
+  contractId?: string,
 ): Promise<void> {
   await buildAndSubmit(callerAddress, "execute", [
     nativeToScVal(callerAddress, { type: "address" }),
     nativeToScVal(BigInt(proposalId), { type: "u64" }),
-  ]);
+  ], contractId);
+}
+
+export async function simulateProposalExecution(
+  callerAddress: string,
+  proposalId: number,
+  contractId: string = CONTRACT_ID,
+): Promise<{ feeEstimate: number; authorizationEntryCount: number }> {
+  const account = await server.getAccount(callerAddress);
+  const contract = new Contract(contractId);
+  const tx = new TransactionBuilder(account, {
+    fee: "100000",
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(contract.call(
+      "execute",
+      nativeToScVal(callerAddress, { type: "address" }),
+      nativeToScVal(BigInt(proposalId), { type: "u64" }),
+    ))
+    .setTimeout(30)
+    .build();
+
+  const simulation = await server.simulateTransaction(tx);
+  if (!rpc.Api.isSimulationSuccess(simulation)) {
+    const err = simulation as rpc.Api.SimulateTransactionErrorResponse;
+    throw new Error(`Execution dry-run failed: ${err.error ?? "simulation failed"}`);
+  }
+
+  const result = simulation as rpc.Api.SimulateTransactionSuccessResponse;
+  const authorizationEntryCount = Array.isArray(result.result?.auth)
+    ? result.result.auth.length
+    : 0;
+  return {
+    feeEstimate: Number(BigInt(result.minResourceFee) + 100000n) / 10_000_000,
+    authorizationEntryCount,
+  };
 }
 
 export async function revokeProposal(
   callerAddress: string,
-  proposalId: number
+  proposalId: number,
+  contractId?: string,
 ): Promise<void> {
   await buildAndSubmit(callerAddress, "revoke", [
     nativeToScVal(callerAddress, { type: "address" }),
     nativeToScVal(BigInt(proposalId), { type: "u64" }),
-  ]);
+  ], contractId);
 }
 
 export async function disburseRecurring(
@@ -389,12 +562,52 @@ export async function createProposal(
   deadlineTs: bigint,
   category: ProposalCategory = "Transfer"
 ): Promise<void> {
-  // Contract signature: create_proposal(proposer, to, amount, token, description, deadline, category)
+  await createBatchProposal(
+    callerAddress,
+    [{ to, tokenAddress, amount }],
+    description,
+    deadlineTs,
+    category,
+  );
+}
+
+export async function createProposalWithAttachment(
+  callerAddress: string,
+  to: string,
+  tokenAddress: string,
+  amount: bigint,
+  description: string,
+  deadlineTs: bigint,
+  attachmentDigest: Uint8Array,
+  category: ProposalCategory = "Transfer",
+): Promise<void> {
+  if (attachmentDigest.length !== 32) {
+    throw new Error("Attachment digest must be exactly 32 bytes.");
+  }
+  await buildAndSubmit(callerAddress, "create_proposal_with_attachment", [
+    nativeToScVal(callerAddress, { type: "address" }),
+    xdr.ScVal.scvVec([transferScVal(to, tokenAddress, amount)]),
+    xdr.ScVal.scvString(description),
+    nativeToScVal(deadlineTs, { type: "u64" }),
+    proposalCategoryScVal(category),
+    nativeToScVal(attachmentDigest, { type: "bytes" }),
+  ]);
+}
+
+export async function createBatchProposal(
+  callerAddress: string,
+  transfers: Array<{ to: string; tokenAddress: string; amount: bigint }>,
+  description: string,
+  deadlineTs: bigint,
+  category: ProposalCategory = "Transfer"
+): Promise<void> {
   await buildAndSubmit(callerAddress, "create_proposal", [
     nativeToScVal(callerAddress, { type: "address" }),
-    nativeToScVal(to, { type: "address" }),
-    nativeToScVal(amount, { type: "i128" }),
-    nativeToScVal(tokenAddress, { type: "address" }),
+    xdr.ScVal.scvVec(
+      transfers.map(({ to, tokenAddress, amount }) =>
+        transferScVal(to, tokenAddress, amount),
+      ),
+    ),
     xdr.ScVal.scvString(description),
     nativeToScVal(deadlineTs, { type: "u64" }),
     proposalCategoryScVal(category),
@@ -478,7 +691,7 @@ export async function buildAndAssembleTx(
   args: xdr.ScVal[]
 ): Promise<string> {
   const account = await server.getAccount(callerAddress);
-  const contract = new Contract(CONTRACT_ID);
+  const contract = new Contract(getActiveContractId());
 
   const tx = new TransactionBuilder(account, {
     fee: "100000",
@@ -537,12 +750,70 @@ export async function estimateCreateProposalFee(
 ): Promise<number> {
   return await simulateOnly(callerAddress, "create_proposal", [
     nativeToScVal(callerAddress, { type: "address" }),
-    nativeToScVal(to, { type: "address" }),
-    nativeToScVal(amount, { type: "i128" }),
-    nativeToScVal(tokenAddress, { type: "address" }),
+    xdr.ScVal.scvVec([transferScVal(to, tokenAddress, amount)]),
     xdr.ScVal.scvString(description),
     nativeToScVal(deadlineTs, { type: "u64" }),
     proposalCategoryScVal(category),
+  ]);
+}
+
+export async function estimateCreateRecurringPaymentFee(
+  callerAddress: string,
+  recipient: string,
+  tokenAddress: string,
+  amount: bigint,
+  intervalSeconds: bigint,
+  startTs: bigint,
+  cliffTs: bigint | null,
+  endTs: bigint | null,
+  cap: bigint | null,
+  category: ProposalCategory,
+  kind: "FixedAmountPerPeriod" | "LinearVesting" = "FixedAmountPerPeriod"
+): Promise<number> {
+  return await simulateOnly(callerAddress, "create_recurring_payment", [
+    nativeToScVal(callerAddress, { type: "address" }),
+    nativeToScVal(recipient, { type: "address" }),
+    nativeToScVal(amount, { type: "i128" }),
+    nativeToScVal(tokenAddress, { type: "address" }),
+    nativeToScVal(intervalSeconds, { type: "u64" }),
+    nativeToScVal(startTs, { type: "u64" }),
+    optionalU64ScVal(cliffTs),
+    optionalU64ScVal(endTs),
+    optionalI128ScVal(cap),
+    proposalCategoryScVal(category),
+    xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(kind)]),
+  ]);
+}
+
+export async function createGrantRoleProposal(
+  callerAddress: string,
+  targetAddress: string,
+  role: Role,
+  description: string,
+  deadlineTs: bigint
+): Promise<void> {
+  await buildAndSubmit(callerAddress, "create_grant_role_proposal", [
+    nativeToScVal(callerAddress, { type: "address" }),
+    nativeToScVal(targetAddress, { type: "address" }),
+    nativeToScVal(role, { type: "symbol" }),
+    xdr.ScVal.scvString(description),
+    nativeToScVal(deadlineTs, { type: "u64" }),
+  ]);
+}
+
+export async function createRevokeRoleProposal(
+  callerAddress: string,
+  targetAddress: string,
+  role: Role,
+  description: string,
+  deadlineTs: bigint
+): Promise<void> {
+  await buildAndSubmit(callerAddress, "create_revoke_role_proposal", [
+    nativeToScVal(callerAddress, { type: "address" }),
+    nativeToScVal(targetAddress, { type: "address" }),
+    nativeToScVal(role, { type: "symbol" }),
+    xdr.ScVal.scvString(description),
+    nativeToScVal(deadlineTs, { type: "u64" }),
   ]);
 }
 
@@ -579,6 +850,21 @@ export async function disburseRecurringPayment(
   scheduleId: number
 ): Promise<void> {
   await buildAndSubmit(callerAddress, "disburse_recurring", [
+    nativeToScVal(BigInt(scheduleId), { type: "u64" }),
+  ]);
+}
+
+// Canonical recurring-schedule cancellation path (#738). Cancellation is
+// governance-gated: it must go through the create → approve → execute proposal
+// lifecycle. The legacy direct on-chain `cancel_recurring_schedule` entrypoint
+// is deprecated and always returns a `DeprecatedEntrypoint` error.
+
+export async function claimStream(
+  recipientAddress: string,
+  scheduleId: number
+): Promise<void> {
+  await buildAndSubmit(recipientAddress, "claim_stream", [
+    nativeToScVal(recipientAddress, { type: "address" }),
     nativeToScVal(BigInt(scheduleId), { type: "u64" }),
   ]);
 }
@@ -702,4 +988,3 @@ export async function createChangeOwnerWeightProposal(
     nativeToScVal(deadlineTs, { type: "u64" }),
   ]);
 }
-
