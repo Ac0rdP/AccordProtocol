@@ -3,13 +3,18 @@ import type { Proposal } from "../types/accord";
 import {
   buildBudgetPairKey,
   computeBudgetUtilizations,
+  createCostCenter,
   DEFAULT_TREASURY_ID,
   DepartmentBudgetStore,
   periodsOverlap,
   proposalsToDepartmentSpend,
   removePeriodBudget,
+  renameCostCenter,
+  renameCostCenterWithAssignments,
+  setCostCenterArchived,
   setPeriodBudget,
   SYNTHETIC_BUDGET_FIXTURES,
+  SYNTHETIC_COST_CENTERS,
   SYNTHETIC_SPEND_FIXTURES,
   validateBudgetInput,
 } from "./forecast";
@@ -359,7 +364,7 @@ describe("forecast period budgets", () => {
 
   test("helper utilities normalize keys and detect overlaps cleanly", () => {
     expect(buildBudgetPairKey(" Primary ", " Engineering ", "usdc")).toBe(
-      "primary::engineering::USDC",
+      "primary::name:engineering::USDC",
     );
     expect(
       periodsOverlap("2026-01-01", "2026-03-31", "2026-04-01", "2026-06-30"),
@@ -367,5 +372,137 @@ describe("forecast period budgets", () => {
     expect(
       periodsOverlap("2026-01-01", "2026-03-31", "2026-03-31", "2026-06-30"),
     ).toBe(true);
+  });
+});
+
+describe("treasury cost centers", () => {
+  test("creates cost centers with stable IDs and allows archiving and restoring", () => {
+    const created = createCostCenter(SYNTHETIC_COST_CENTERS, {
+      treasury: DEFAULT_TREASURY_ID,
+      name: "Marketing",
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const stableId = created.costCenter.id;
+    expect(stableId).toBe("cc-primary-treasury-marketing");
+    expect(created.costCenter.archived).toBe(false);
+
+    const archived = setCostCenterArchived(created.costCenters, stableId, true);
+    expect(archived.ok).toBe(true);
+    if (!archived.ok) return;
+    expect(archived.costCenter.id).toBe(stableId);
+    expect(archived.costCenter.archived).toBe(true);
+
+    // Assigning a new budget to an archived cost center is rejected
+    const budgetOnArchived = setPeriodBudget(
+      SYNTHETIC_BUDGET_FIXTURES,
+      {
+        treasury: DEFAULT_TREASURY_ID,
+        costCenterId: stableId,
+        costCenter: "Marketing",
+        token: "USDC",
+        periodStart: "2026-01-01",
+        periodEnd: "2026-03-31",
+        limit: 5000,
+      },
+      archived.costCenters,
+    );
+    expect(budgetOnArchived.ok).toBe(false);
+
+    const restored = setCostCenterArchived(
+      archived.costCenters,
+      stableId,
+      false,
+    );
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+    expect(restored.costCenter.archived).toBe(false);
+  });
+
+  test("renaming a cost center keeps its stable ID and preserves earlier budget and spend assignments", () => {
+    const renamed = renameCostCenterWithAssignments(
+      {
+        costCenters: SYNTHETIC_COST_CENTERS,
+        budgets: SYNTHETIC_BUDGET_FIXTURES,
+        spendRecords: SYNTHETIC_SPEND_FIXTURES,
+      },
+      "cc-primary-engineering",
+      "Core Protocol",
+    );
+
+    expect(renamed.ok).toBe(true);
+    if (!renamed.ok) return;
+
+    expect(renamed.costCenter.id).toBe("cc-primary-engineering");
+    expect(renamed.costCenter.name).toBe("Core Protocol");
+
+    const utilizations = computeBudgetUtilizations(
+      renamed.budgets,
+      renamed.spendRecords,
+      renamed.costCenters,
+    );
+    const q1 = utilizations.find(
+      (u) => u.budget.id === "fixture-primary-eng-usdc-q1",
+    );
+    expect(q1?.budget.costCenterId).toBe("cc-primary-engineering");
+    expect(q1?.budget.costCenter).toBe("Core Protocol");
+    expect(q1?.spent).toBe(18500);
+    expect(q1?.remaining).toBe(6500);
+
+    // Overlapping periods on the renamed center are still rejected by stable ID
+    const overlapAfterRename = setPeriodBudget(
+      renamed.budgets,
+      {
+        treasury: DEFAULT_TREASURY_ID,
+        costCenterId: "cc-primary-engineering",
+        costCenter: "Core Protocol",
+        token: "USDC",
+        periodStart: "2026-03-01",
+        periodEnd: "2026-04-15",
+        limit: 12000,
+      },
+      renamed.costCenters,
+    );
+    expect(overlapAfterRename.ok).toBe(false);
+  });
+
+  test("edge cases: rejects duplicate names within same treasury, empty names, and missing IDs", () => {
+    const duplicate = createCostCenter(SYNTHETIC_COST_CENTERS, {
+      treasury: DEFAULT_TREASURY_ID,
+      name: " engineering ",
+    });
+    expect(duplicate.ok).toBe(false);
+
+    // Same name in another treasury is allowed
+    const otherTreasury = createCostCenter(SYNTHETIC_COST_CENTERS, {
+      treasury: "Ecosystem Treasury",
+      name: "Engineering",
+    });
+    expect(otherTreasury.ok).toBe(true);
+
+    // Renaming to collide with another center in the same treasury fails
+    const renameCollision = renameCostCenter(
+      SYNTHETIC_COST_CENTERS,
+      "cc-primary-engineering",
+      "Grants",
+    );
+    expect(renameCollision.ok).toBe(false);
+
+    // Blank name fails
+    const blankRename = renameCostCenter(
+      SYNTHETIC_COST_CENTERS,
+      "cc-primary-engineering",
+      "   ",
+    );
+    expect(blankRename.ok).toBe(false);
+
+    // Missing ID fails cleanly
+    const missing = setCostCenterArchived(
+      SYNTHETIC_COST_CENTERS,
+      "cc-does-not-exist",
+      true,
+    );
+    expect(missing.ok).toBe(false);
   });
 });

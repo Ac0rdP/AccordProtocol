@@ -2,13 +2,19 @@ import { useMemo, useState, type FormEvent } from "react";
 import type { Proposal } from "../types/accord";
 import {
   computeBudgetUtilizations,
+  createCostCenter,
   DEFAULT_TREASURY_ID,
   proposalsToDepartmentSpend,
   removePeriodBudget,
+  renameCostCenterWithAssignments,
+  setCostCenterArchived,
   setPeriodBudget,
   SYNTHETIC_BUDGET_FIXTURES,
+  SYNTHETIC_COST_CENTERS,
   SYNTHETIC_SPEND_FIXTURES,
   type BudgetStatus,
+  type CostCenter,
+  type DepartmentSpendRecord,
   type PeriodBudget,
 } from "../lib/forecast";
 
@@ -38,17 +44,37 @@ function formatTokenAmount(value: number, token: string): string {
 export function DepartmentBudgetsSection({
   proposals = [],
 }: DepartmentBudgetsSectionProps) {
+  const [costCenters, setCostCenters] = useState<CostCenter[]>(() => [
+    ...SYNTHETIC_COST_CENTERS,
+  ]);
   const [budgets, setBudgets] = useState<PeriodBudget[]>(() => [
     ...SYNTHETIC_BUDGET_FIXTURES,
   ]);
+  const [syntheticSpend, setSyntheticSpend] = useState<DepartmentSpendRecord[]>(
+    () => [...SYNTHETIC_SPEND_FIXTURES],
+  );
   const [includeLiveProposals, setIncludeLiveProposals] = useState(false);
 
   const [treasuryFilter, setTreasuryFilter] = useState<string>("all");
   const [tokenFilter, setTokenFilter] = useState<string>("all");
+  const [showArchivedCenters, setShowArchivedCenters] = useState(false);
 
-  // Off-chain planning form state
+  // Cost center creation & inline rename state
+  const [newCenterTreasury, setNewCenterTreasury] =
+    useState<string>(DEFAULT_TREASURY_ID);
+  const [newCenterName, setNewCenterName] = useState<string>("");
+  const [editingCenterId, setEditingCenterId] = useState<string | null>(null);
+  const [editingCenterName, setEditingCenterName] = useState<string>("");
+  const [centerMessage, setCenterMessage] = useState<{
+    type: "error" | "status";
+    text: string;
+  } | null>(null);
+
+  // Off-chain planning budget form state
   const [treasury, setTreasury] = useState<string>(DEFAULT_TREASURY_ID);
-  const [costCenter, setCostCenter] = useState<string>("Engineering");
+  const [selectedCenterId, setSelectedCenterId] = useState<string>(
+    SYNTHETIC_COST_CENTERS[0].id,
+  );
   const [token, setToken] = useState<string>("USDC");
   const [periodStart, setPeriodStart] = useState<string>("2026-07-01");
   const [periodEnd, setPeriodEnd] = useState<string>("2026-09-30");
@@ -57,24 +83,61 @@ export function DepartmentBudgetsSection({
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
   const treasuryOptions = useMemo(() => {
-    const set = new Set<string>(budgets.map((b) => b.treasury));
+    const set = new Set<string>([
+      ...costCenters.map((c) => c.treasury),
+      ...budgets.map((b) => b.treasury),
+    ]);
     return ["all", ...Array.from(set).sort()];
-  }, [budgets]);
+  }, [costCenters, budgets]);
 
   const tokenOptions = useMemo(() => {
     const set = new Set<string>(budgets.map((b) => b.token));
     return ["all", ...Array.from(set).sort()];
   }, [budgets]);
 
+  const activeCentersForForm = useMemo(() => {
+    const normTreasury = treasury.trim().toLowerCase();
+    return costCenters.filter(
+      (c) => !c.archived && c.treasury.trim().toLowerCase() === normTreasury,
+    );
+  }, [costCenters, treasury]);
+
+  const effectiveCenterId = useMemo(() => {
+    if (activeCentersForForm.some((c) => c.id === selectedCenterId)) {
+      return selectedCenterId;
+    }
+    return activeCentersForForm[0]?.id ?? "";
+  }, [activeCentersForForm, selectedCenterId]);
+
+  const visibleCostCenters = useMemo(() => {
+    return costCenters.filter((c) => {
+      if (!showArchivedCenters && c.archived) return false;
+      if (treasuryFilter !== "all" && c.treasury !== treasuryFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [costCenters, showArchivedCenters, treasuryFilter]);
+
+  const budgetCountByCenterId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const b of budgets) {
+      if (b.costCenterId) {
+        counts.set(b.costCenterId, (counts.get(b.costCenterId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [budgets]);
+
   const spendRecords = useMemo(() => {
     if (!includeLiveProposals || proposals.length === 0) {
-      return SYNTHETIC_SPEND_FIXTURES;
+      return syntheticSpend;
     }
     return [
-      ...SYNTHETIC_SPEND_FIXTURES,
-      ...proposalsToDepartmentSpend(proposals, DEFAULT_TREASURY_ID),
+      ...syntheticSpend,
+      ...proposalsToDepartmentSpend(proposals, DEFAULT_TREASURY_ID, costCenters),
     ];
-  }, [includeLiveProposals, proposals]);
+  }, [includeLiveProposals, proposals, syntheticSpend, costCenters]);
 
   const utilizations = useMemo(() => {
     const filteredBudgets = budgets.filter((b) => {
@@ -86,23 +149,108 @@ export function DepartmentBudgetsSection({
       }
       return true;
     });
-    return computeBudgetUtilizations(filteredBudgets, spendRecords);
-  }, [budgets, spendRecords, treasuryFilter, tokenFilter]);
+    return computeBudgetUtilizations(filteredBudgets, spendRecords, costCenters);
+  }, [budgets, spendRecords, costCenters, treasuryFilter, tokenFilter]);
+
+  const handleCreateCostCenter = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setCenterMessage(null);
+
+    const res = createCostCenter(costCenters, {
+      treasury: newCenterTreasury,
+      name: newCenterName,
+    });
+    if (!res.ok) {
+      setCenterMessage({ type: "error", text: res.error });
+      return;
+    }
+
+    setCostCenters(res.costCenters);
+    setNewCenterName("");
+    setCenterMessage({
+      type: "status",
+      text: `Created cost center "${res.costCenter.name}" (${res.costCenter.id}) for ${res.costCenter.treasury}.`,
+    });
+  };
+
+  const startRename = (center: CostCenter) => {
+    setCenterMessage(null);
+    setEditingCenterId(center.id);
+    setEditingCenterName(center.name);
+  };
+
+  const handleSaveRename = (id: string) => {
+    setCenterMessage(null);
+    const res = renameCostCenterWithAssignments(
+      { costCenters, budgets, spendRecords: syntheticSpend },
+      id,
+      editingCenterName,
+    );
+    if (!res.ok) {
+      setCenterMessage({ type: "error", text: res.error });
+      return;
+    }
+
+    setCostCenters(res.costCenters);
+    setBudgets(res.budgets);
+    setSyntheticSpend(res.spendRecords);
+    setEditingCenterId(null);
+    setEditingCenterName("");
+    setCenterMessage({
+      type: "status",
+      text: `Renamed center ${res.costCenter.id} to "${res.costCenter.name}" with earlier assignments preserved.`,
+    });
+  };
+
+  const handleToggleArchive = (center: CostCenter) => {
+    setCenterMessage(null);
+    const res = setCostCenterArchived(costCenters, center.id, !center.archived);
+    if (!res.ok) {
+      setCenterMessage({ type: "error", text: res.error });
+      return;
+    }
+
+    setCostCenters(res.costCenters);
+    if (editingCenterId === center.id) {
+      setEditingCenterId(null);
+    }
+    setCenterMessage({
+      type: "status",
+      text: res.costCenter.archived
+        ? `Archived "${res.costCenter.name}" (${res.costCenter.id}). Existing assignments remain auditable.`
+        : `Restored "${res.costCenter.name}" (${res.costCenter.id}) for active planning.`,
+    });
+  };
 
   const handleAddBudget = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setFormError(null);
     setFormSuccess(null);
 
+    const chosenCenter = activeCentersForForm.find(
+      (c) => c.id === effectiveCenterId,
+    );
+    if (!chosenCenter) {
+      setFormError(
+        `No active cost center selected for ${treasury.trim() || "this treasury"}. Create or restore a cost center first.`,
+      );
+      return;
+    }
+
     const parsedLimit = Number(limitInput);
-    const result = setPeriodBudget(budgets, {
-      treasury,
-      costCenter,
-      token,
-      periodStart,
-      periodEnd,
-      limit: parsedLimit,
-    });
+    const result = setPeriodBudget(
+      budgets,
+      {
+        treasury,
+        costCenterId: chosenCenter.id,
+        costCenter: chosenCenter.name,
+        token,
+        periodStart,
+        periodEnd,
+        limit: parsedLimit,
+      },
+      costCenters,
+    );
 
     if (!result.ok) {
       setFormError(result.error);
@@ -124,9 +272,15 @@ export function DepartmentBudgetsSection({
   const handleResetFixtures = () => {
     setFormError(null);
     setFormSuccess(null);
+    setCenterMessage(null);
+    setEditingCenterId(null);
     setTreasuryFilter("all");
     setTokenFilter("all");
+    setShowArchivedCenters(false);
+    setCostCenters([...SYNTHETIC_COST_CENTERS]);
     setBudgets([...SYNTHETIC_BUDGET_FIXTURES]);
+    setSyntheticSpend([...SYNTHETIC_SPEND_FIXTURES]);
+    setSelectedCenterId(SYNTHETIC_COST_CENTERS[0].id);
   };
 
   return (
@@ -155,6 +309,169 @@ export function DepartmentBudgetsSection({
           >
             Reset Fixtures
           </button>
+        </div>
+      </div>
+
+      <div className="mb-6 p-4 rounded-lg bg-zinc-950/60 border border-zinc-800/80">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <div>
+            <h4 className="text-xs font-semibold text-zinc-200">
+              Treasury Cost Centers
+            </h4>
+            <p className="text-[11px] text-zinc-500">
+              Stable IDs preserve budget and spending history when a center is
+              renamed or archived.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={showArchivedCenters}
+              onChange={(e) => setShowArchivedCenters(e.target.checked)}
+              className="rounded border-zinc-700 bg-zinc-950 text-emerald-500 focus:ring-zinc-400"
+            />
+            Show archived centers
+          </label>
+        </div>
+
+        <form
+          onSubmit={handleCreateCostCenter}
+          className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4"
+        >
+          <div>
+            <label
+              htmlFor="new-center-treasury"
+              className="block text-xs text-zinc-500 mb-1"
+            >
+              New Center Treasury
+            </label>
+            <input
+              id="new-center-treasury"
+              type="text"
+              value={newCenterTreasury}
+              onChange={(e) => setNewCenterTreasury(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-1.5 text-white text-sm focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="new-center-name"
+              className="block text-xs text-zinc-500 mb-1"
+            >
+              New Center Name
+            </label>
+            <input
+              id="new-center-name"
+              type="text"
+              value={newCenterName}
+              onChange={(e) => setNewCenterName(e.target.value)}
+              placeholder="e.g. Marketing"
+              className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-1.5 text-white text-sm placeholder-zinc-600 focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+            />
+          </div>
+          <div className="flex items-end">
+            <button
+              type="submit"
+              className="w-full text-xs px-3 py-2 bg-zinc-800 text-zinc-100 hover:bg-zinc-700 rounded-lg font-medium transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+            >
+              Add Cost Center
+            </button>
+          </div>
+        </form>
+
+        {centerMessage && (
+          <div
+            role={centerMessage.type === "error" ? "alert" : "status"}
+            className={`mb-3 rounded-lg border px-3 py-2 text-xs ${
+              centerMessage.type === "error"
+                ? "border-red-500/30 bg-red-500/10 text-red-300"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+            }`}
+          >
+            {centerMessage.text}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          {visibleCostCenters.map((center) => {
+            const assignedCount = budgetCountByCenterId.get(center.id) ?? 0;
+            const isEditing = editingCenterId === center.id;
+            return (
+              <div
+                key={center.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  {isEditing ? (
+                    <div className="flex items-center gap-2">
+                      <input
+                        aria-label={`Edit name for ${center.id}`}
+                        type="text"
+                        value={editingCenterName}
+                        onChange={(e) => setEditingCenterName(e.target.value)}
+                        className="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-white text-xs focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveRename(center.id)}
+                        className="px-2 py-1 rounded bg-emerald-600 text-white hover:bg-emerald-500"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingCenterId(null)}
+                        className="px-2 py-1 rounded bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-white">
+                          {center.name}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                            center.archived
+                              ? "bg-zinc-800 text-zinc-400 border-zinc-700"
+                              : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                          }`}
+                        >
+                          {center.archived ? "Archived" : "Active"}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-500 font-mono truncate">
+                        {center.id} · {center.treasury} · {assignedCount} budget
+                        {assignedCount === 1 ? "" : "s"}
+                      </div>
+                    </>
+                  )}
+                </div>
+                {!isEditing && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => startRename(center)}
+                      aria-label={`Rename ${center.name} (${center.treasury})`}
+                      className="px-2 py-1 rounded bg-zinc-800 text-zinc-200 hover:bg-zinc-700 transition-colors"
+                    >
+                      Rename
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleArchive(center)}
+                      aria-label={`${center.archived ? "Restore" : "Archive"} ${center.name} (${center.treasury})`}
+                      className="px-2 py-1 rounded bg-zinc-800 text-zinc-300 hover:bg-zinc-700 transition-colors"
+                    >
+                      {center.archived ? "Restore" : "Archive"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -238,13 +555,22 @@ export function DepartmentBudgetsSection({
           >
             Cost Center
           </label>
-          <input
+          <select
             id="budget-cost-center"
-            type="text"
-            value={costCenter}
-            onChange={(e) => setCostCenter(e.target.value)}
+            value={effectiveCenterId}
+            onChange={(e) => setSelectedCenterId(e.target.value)}
             className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-1.5 text-white text-sm focus:ring-2 focus:ring-zinc-400 focus:outline-none"
-          />
+          >
+            {activeCentersForForm.length === 0 ? (
+              <option value="">No active cost centers</option>
+            ) : (
+              activeCentersForForm.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))
+            )}
+          </select>
         </div>
         <div>
           <label
