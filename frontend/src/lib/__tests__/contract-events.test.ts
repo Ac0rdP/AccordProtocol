@@ -1,6 +1,17 @@
 import { describe, test, expect, vi, beforeEach } from "vitest";
-import { getLatestLedger, getContractEvents, mapProposal } from "../contract";
+import {
+  getLatestLedger,
+  getContractEvents,
+  getProposalEvents,
+  mapProposal,
+  dedupeContractEvents,
+} from "../contract";
 import { rpc } from "@stellar/stellar-sdk";
+
+const { mockGetLatestLedger, mockGetEvents } = vi.hoisted(() => ({
+  mockGetLatestLedger: vi.fn(),
+  mockGetEvents: vi.fn(),
+}));
 
 // Mock the rpc.Server instance directly through vi
 vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
@@ -118,12 +129,23 @@ describe("Contract Events API", () => {
           ledger: 104,
           ledgerClosedAt: "2026-06-27T12:40:00Z",
         },
+        {
+          topic: ["str_clm"],
+          value: {
+            proposal_id: 1,
+            schedule_id: 10,
+            amount: 250000000n,
+            token: "XLM",
+          },
+          ledger: 105,
+          ledgerClosedAt: "2026-06-27T12:50:00Z",
+        },
       ],
-      latestLedger: 105,
+      latestLedger: 106,
     });
 
     const events = await getProposalEvents(1);
-    expect(events).toHaveLength(4);
+    expect(events).toHaveLength(5);
 
     expect(events[0]).toMatchObject({
       type: "recurring_payment_created",
@@ -155,6 +177,15 @@ describe("Contract Events API", () => {
       scheduleId: 10,
       details: "Schedule #10 · Terminated",
       ledger: 104,
+    });
+
+    expect(events[4]).toMatchObject({
+      type: "recurring_stream_claimed",
+      scheduleId: 10,
+      amount: "25",
+      token: "XLM",
+      details: "Schedule #10 · 25 XLM",
+      ledger: 105,
     });
   });
 
@@ -214,5 +245,20 @@ describe("Contract Events API", () => {
     expect(proposal.amount).toBe("25");
     expect(proposal.token).toBe("Owner weight");
   });
+
+  test("deduplicates overlapping event polls by ledger, tx hash, and event index", () => {
+    const events = [
+      { ledger: 200, txHash: "tx-b", eventIndex: 2, value: "later" },
+      { ledger: 100, txHash: "tx-a", eventIndex: 1, value: "first" },
+      { ledger: 100, txHash: "tx-a", eventIndex: 1, value: "duplicate" },
+      { ledger: 150, txHash: "tx-c", eventIndex: 0, value: "middle" },
+    ];
+
+    const deduped = dedupeContractEvents(events);
+
+    expect(deduped).toHaveLength(3);
+    expect(deduped.map((event) => event.value)).toEqual(["first", "middle", "later"]);
+  });
 });
 
+// TODO: Add a test proving that replaying a ledger range never double-counts events (idempotency)

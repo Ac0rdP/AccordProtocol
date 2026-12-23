@@ -15,17 +15,14 @@ import type {
   ProposalEvent,
   ProposalEventType,
   ProposalStatus,
-  RecurringSchedule,
   RecurringKind,
   RecurringPayment,
+  RecurringSchedule,
   RecurringStatus,
   Role,
 } from "../types/accord";
-import {
-  stroopsToDisplay,
-  formatDeadline,
-  shortenAddr,
-} from "./soroban";
+import { stroopsToDisplay, formatDeadline, shortenAddr } from "./soroban";
+import { getActiveContractId } from "./activeContract";
 
 const RPC_URL = import.meta.env.VITE_SOROBAN_RPC_URL as string;
 const CONTRACT_ID = import.meta.env.VITE_CONTRACT_ADDRESS as string;
@@ -38,9 +35,10 @@ const server = new rpc.Server(RPC_URL);
 async function simulateView(
   fn: string,
   args: xdr.ScVal[] = [],
+  contractId = getActiveContractId(),
 ): Promise<xdr.ScVal> {
   const account = await server.getAccount(SIM_SOURCE);
-  const contract = new Contract(CONTRACT_ID);
+  const contract = new Contract(contractId);
   const tx = new TransactionBuilder(account, {
     fee: "100",
     networkPassphrase: NETWORK_PASSPHRASE,
@@ -110,7 +108,11 @@ function safeBigInt(value: unknown): bigint {
 
 function mapKindDetails(
   kind: unknown,
-): Pick<Proposal, "kind" | "to" | "amount" | "token"> {
+): Pick<Proposal, "kind" | "to" | "amount" | "token"> & {
+  rawAmount?: string;
+  tokenAddress?: string;
+  recipientAddress?: string;
+} {
   if (!kind || typeof kind !== "object") {
     return {
       kind: "transfer",
@@ -126,13 +128,18 @@ function mapKindDetails(
   const values = Array.isArray(payload) ? payload : [payload];
 
   switch (normalizedVariant) {
-    case "transfer":
+    case "transfer": {
+      const rawStroops = safeBigInt(values[1]);
       return {
         kind: "transfer",
         to: shortenAddr(String(values[0] ?? "Unknown")),
-        amount: stroopsToDisplay(safeBigInt(values[1])),
+        recipientAddress: String(values[0] ?? ""),
+        amount: stroopsToDisplay(rawStroops),
+        rawAmount: String(rawStroops),
         token: shortenAddr(String(values[2] ?? "Unknown")),
+        tokenAddress: String(values[2] ?? ""),
       };
+    }
     case "addowner":
       return {
         kind: "add_owner",
@@ -202,6 +209,7 @@ export function mapProposal(raw: any, threshold: number): Proposal {
     kind: details.kind,
     to: details.to,
     amount: details.amount,
+    rawAmount: details.rawAmount,
     token: details.token,
     description: String(raw.description),
     approvals: Number(raw.approvals),
@@ -217,7 +225,19 @@ export function mapProposal(raw: any, threshold: number): Proposal {
     userHasApproved: false,
     approverAddresses: [],
     executedAt: formatDeadline(rawDeadline),
+    attachmentHash: mapAttachmentHash(raw.attachment_hash),
   };
+}
+
+function mapAttachmentHash(value: unknown): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (value instanceof Uint8Array) {
+    return Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  if (Array.isArray(value) && value.every((byte) => typeof byte === "number")) {
+    return value.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return undefined;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -266,40 +286,26 @@ export async function getActiveDelegations(): Promise<Delegation[]> {
   }
 }
 
-const ROLE_ALIASES: Record<string, Role> = {
-  owner: "owner",
-  admin: "admin",
-  guardian: "guardian",
-  manager: "manager",
-  operator: "operator",
-  viewer: "viewer",
-  maintainer: "manager",
-  administrator: "admin",
-};
-
-function normalizeRole(value: unknown): Role | null {
-  if (typeof value === "string") {
-    const key = value.trim();
-    if (!key) return null;
-    const normalized = key.toLowerCase();
-    return ROLE_ALIASES[normalized] ?? null;
+function mapAccessRole(raw: unknown): Role | null {
+  let key: string;
+  if (typeof raw === "string") {
+    key = raw;
+  } else if (raw && typeof raw === "object") {
+    key = Object.keys(raw as object)[0] ?? "";
+  } else {
+    return null;
   }
 
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>);
-    if (!entries.length) return null;
-    const variant = String(entries[0][0]);
-    return normalizeRole(variant);
-  }
-
-  return null;
+  // Single source of truth for role-name aliases so the "list all roles" and
+  // "roles for this address" paths can never drift apart.
+  return mapRole(key);
 }
 
 function mapRoleList(raw: unknown): Role[] {
   if (!Array.isArray(raw)) return [];
   const roles: Role[] = [];
   for (const entry of raw) {
-    const role = normalizeRole(entry);
+    const role = mapAccessRole(entry);
     if (role && !roles.includes(role)) {
       roles.push(role);
     }
@@ -316,24 +322,41 @@ export async function getRoleVersion(): Promise<number> {
   }
 }
 
-export async function getRoles(): Promise<Role[]> {
+export async function getRoles(
+  address?: string,
+  ownerAddresses: string[] = [],
+  contractId: string = CONTRACT_ID,
+): Promise<Role[]> {
+  if (!address) {
+    try {
+      const val = await simulateView("get_roles", [], contractId);
+      return mapRoleList(scValToNative(val));
+    } catch {
+      return [];
+    }
+  }
+
   try {
-    const val = await simulateView("get_roles");
-    return mapRoleList(scValToNative(val));
+    const val = await simulateView("get_roles", [
+      nativeToScVal(address, { type: "address" }),
+    ], contractId);
+    return mapRoles(scValToNative(val));
   } catch {
+    if (ownerAddresses.includes(address)) {
+      return ["Owner"];
+    }
     return [];
   }
 }
 
 export async function hasRole(
   walletAddress: string,
-  role: Role | string,
+  role: Role,
 ): Promise<boolean> {
   try {
-    const normalized = normalizeRole(role) ?? String(role).trim();
     const val = await simulateView("has_role", [
       nativeToScVal(walletAddress, { type: "address" }),
-      nativeToScVal(normalized, { type: "symbol" }),
+      nativeToScVal(role, { type: "symbol" }),
     ]);
     return Boolean(scValToNative(val));
   } catch {
@@ -341,11 +364,10 @@ export async function hasRole(
   }
 }
 
-export async function getRoleMembers(role: Role | string): Promise<string[]> {
+export async function getRoleMembers(role: Role): Promise<string[]> {
   try {
-    const normalized = normalizeRole(role) ?? String(role).trim();
     const val = await simulateView("get_role_members", [
-      nativeToScVal(normalized, { type: "symbol" }),
+      nativeToScVal(role, { type: "symbol" }),
     ]);
     const raw = scValToNative(val);
     return Array.isArray(raw) ? raw.map(String) : [];
@@ -354,57 +376,64 @@ export async function getRoleMembers(role: Role | string): Promise<string[]> {
   }
 }
 
-export async function getApproverWeight(owner: string): Promise<number> {
-  try {
-    const val = await simulateView("get_owner_weight", [
-      nativeToScVal(owner, { type: "address" }),
-    ]);
-    return Number(scValToNative(val));
-  } catch {
-    return 0; // Safe fallback when address is not a current owner
-  }
-}
-
-export async function getOwners(): Promise<string[]> {
-  const val = await simulateView("get_owners");
-  return scValToNative(val) as string[];
-}
-
 export async function getOwnerWeight(owner: string): Promise<bigint> {
   try {
     const val = await simulateView("get_owner_weight", [
       nativeToScVal(owner, { type: "address" }),
     ]);
-    const raw = scValToNative(val);
-    return safeBigInt(raw);
+    return safeBigInt(scValToNative(val));
   } catch {
     return 0n;
   }
 }
 
-export async function getOwnerWeights(): Promise<
-  Array<{ address: string; weight: number }>
-> {
+export async function getApproverWeight(owner: string): Promise<number> {
+  try {
+    return Number(await getOwnerWeight(owner));
+  } catch {
+    return 0; // Safe fallback when address is not a current owner
+  }
+}
+
+export async function getOwners(contractId?: string): Promise<string[]> {
+  const val = await simulateView("get_owners", [], contractId);
+  return scValToNative(val) as string[];
+}
+
+export async function getOwnerWeights(): Promise<Array<{ address: string; weight: number }>> {
   try {
     const val = await simulateView("get_owner_weights");
-    const raw = scValToNative(val) as Array<{
-      owner?: string;
-      address?: string;
-      weight?: number;
-    }>;
-    return (raw ?? []).map((entry) => ({
-      address: String(entry.owner ?? entry.address ?? ""),
-      weight: Number(entry.weight ?? 0),
-    }));
+    const raw = scValToNative(val);
+    if (!Array.isArray(raw)) return [];
+
+    return raw.map((entry) => {
+      const owner =
+        entry && typeof entry === "object"
+          ? (entry as Record<string, unknown>).address ??
+            (entry as Record<string, unknown>).owner ??
+            ""
+          : "";
+      const weightValue =
+        entry && typeof entry === "object"
+          ? (entry as Record<string, unknown>).weight ??
+            (entry as Record<string, unknown>).value ??
+            0
+          : 0;
+
+      return {
+        address: String(owner),
+        weight: Number(weightValue ?? 0),
+      };
+    });
   } catch {
     return [];
   }
 }
 
-export async function getTotalWeight(): Promise<number> {
+export async function getTotalWeight(contractId?: string): Promise<number> {
   try {
-    const val = await simulateView("get_total_weight");
-    return Number(scValToNative(val));
+    const val = await simulateView("get_total_weight", [], contractId);
+    return Number(scValToNative(val) ?? 0);
   } catch {
     return 0;
   }
@@ -413,23 +442,59 @@ export async function getTotalWeight(): Promise<number> {
 export async function getRequiredQuorumWeight(): Promise<number> {
   try {
     const val = await simulateView("get_required_quorum_weight");
-    return Number(scValToNative(val));
+    return Number(scValToNative(val) ?? 0);
   } catch {
-    return 0;
+    return getThreshold();
   }
 }
 
 export async function getWeightCapPct(): Promise<number> {
   try {
-    const val = await simulateView("get_max_single_owner_weight_pct");
-    return Number(scValToNative(val));
+    const val = await simulateView("get_weight_cap_pct");
+    return Number(scValToNative(val) ?? 50);
   } catch {
     return 50;
   }
 }
 
-export async function getThreshold(): Promise<number> {
-  const val = await simulateView("get_threshold");
+function mapRole(raw: unknown): Role | null {
+  const role = typeof raw === "string"
+    ? raw
+    : raw && typeof raw === "object"
+      ? Object.keys(raw as object)[0]
+      : "";
+
+  switch (role.toLowerCase()) {
+    case "owner":
+      return "Owner";
+    case "viewer":
+      return "Viewer";
+    case "guardian":
+      return "Guardian";
+    case "spendinglimit":
+    case "spending_limit":
+    case "spending-limit":
+      return "SpendingLimit";
+    case "proposer":
+      return "Proposer";
+    case "approver":
+      return "Approver";
+    case "executor":
+      return "Executor";
+    default:
+      return null;
+  }
+}
+
+function mapRoles(raw: unknown): Role[] {
+  const values = Array.isArray(raw) ? raw : [raw];
+  return Array.from(
+    new Set(values.map(mapRole).filter((role): role is Role => role !== null))
+  );
+}
+
+export async function getThreshold(contractId?: string): Promise<number> {
+  const val = await simulateView("get_threshold", [], contractId);
   return Number(scValToNative(val));
 }
 
@@ -449,21 +514,98 @@ export async function getSpendingLimit(
   }
 }
 
-export async function getTotalProposals(): Promise<number> {
-  const val = await simulateView("get_total_proposals");
+export async function getTotalProposals(contractId?: string): Promise<number> {
+  const val = await simulateView("get_total_proposals", [], contractId);
   return Number(scValToNative(val));
 }
 
 export async function getProposalsPaged(
   offset: number,
   limit: number,
+  contractId?: string,
 ): Promise<unknown[]> {
   const val = await simulateView("get_proposals_paged", [
     nativeToScVal(BigInt(offset), { type: "u64" }),
     nativeToScVal(limit, { type: "u32" }),
-  ]);
+  ], contractId);
   const result = scValToNative(val);
   return Array.isArray(result) ? result : [];
+}
+
+export type PortfolioContractSummary = {
+  contractId: string;
+  owners: number;
+  totalWeight: number;
+  threshold: number;
+  totalProposals: number;
+  activeProposals: number;
+  readyProposals: number;
+  overdueProposals: number;
+  treasuryXlm: string;
+  treasuryUsdc: string;
+};
+
+export async function getPortfolioContractSummary(
+  contractId: string,
+): Promise<PortfolioContractSummary> {
+  const [ownersValue, thresholdValue, weightValue, totalValue] =
+    await Promise.all([
+      simulateView("get_owners", [], contractId),
+      simulateView("get_threshold", [], contractId),
+      simulateView("get_total_weight", [], contractId),
+      simulateView("get_total_proposals", [], contractId),
+    ]);
+  const ownerAddresses = scValToNative(ownersValue);
+  const threshold = Number(scValToNative(thresholdValue));
+  const totalWeight = Number(scValToNative(weightValue));
+  const totalProposals = Number(scValToNative(totalValue));
+  if (
+    !Array.isArray(ownerAddresses) ||
+    !Number.isSafeInteger(threshold) ||
+    threshold < 0 ||
+    !Number.isSafeInteger(totalWeight) ||
+    totalWeight < 0 ||
+    !Number.isSafeInteger(totalProposals) ||
+    totalProposals < 0
+  ) {
+    throw new Error("Contract returned invalid portfolio summary data.");
+  }
+  const now = Math.floor(Date.now() / 1000);
+  let activeProposals = 0;
+  let readyProposals = 0;
+  let overdueProposals = 0;
+  for (let offset = 0; offset < totalProposals; offset += 50) {
+    const proposalValues = await getProposalsPaged(
+      offset,
+      Math.min(50, totalProposals - offset),
+      contractId,
+    );
+    if (proposalValues.length === 0) break;
+    for (const rawProposal of proposalValues) {
+      const proposal = mapProposal(rawProposal, threshold);
+      if (!["pending", "ready"].includes(proposal.status)) continue;
+      activeProposals += 1;
+      if (proposal.status === "ready") readyProposals += 1;
+      if (proposal.deadlineTs < now) overdueProposals += 1;
+    }
+  }
+  const [treasuryXlm, treasuryUsdc] = await Promise.all([
+    getContractXlmBalance(contractId),
+    getContractUsdcBalance(contractId),
+  ]);
+
+  return {
+    contractId,
+    owners: Array.isArray(ownerAddresses) ? ownerAddresses.length : 0,
+    totalWeight,
+    threshold,
+    totalProposals,
+    activeProposals,
+    readyProposals,
+    overdueProposals,
+    treasuryXlm,
+    treasuryUsdc,
+  };
 }
 
 function mapRecurringStatus(raw: unknown): RecurringStatus {
@@ -484,9 +626,14 @@ function mapRecurringKind(raw: unknown): RecurringKind {
   } else {
     key = "FixedAmountPerPeriod";
   }
-  return key.toLowerCase() === "linearvesting"
-    ? "linear_vesting"
-    : "fixed_amount_per_period";
+  switch (key.toLowerCase()) {
+    case "linearvesting":
+      return "linear_vesting";
+    case "continuousstream":
+      return "continuous_stream";
+    default:
+      return "fixed_amount_per_period";
+  }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -587,11 +734,12 @@ export async function getProposalApprovalProgress(
 export async function hasApproved(
   walletAddress: string,
   proposalId: number,
+  contractId: string = CONTRACT_ID,
 ): Promise<boolean> {
   const val = await simulateView("has_approved", [
     nativeToScVal(walletAddress, { type: "address" }),
     nativeToScVal(BigInt(proposalId), { type: "u64" }),
-  ]);
+  ], contractId);
   return scValToNative(val) as boolean;
 }
 
@@ -605,14 +753,17 @@ export async function getLatestLedger(): Promise<number> {
   }
 }
 
-export async function getContractEvents(fromLedger: number): Promise<number> {
+export async function getContractEvents(
+  fromLedger: number,
+  options: { throwOnError?: boolean } = {},
+): Promise<number> {
   try {
     const res = await server.getEvents({
       startLedger: fromLedger,
       filters: [
         {
           type: "contract",
-          contractIds: [CONTRACT_ID],
+          contractIds: [getActiveContractId()],
         },
       ],
       limit: 100,
@@ -620,6 +771,8 @@ export async function getContractEvents(fromLedger: number): Promise<number> {
     return res.latestLedger || fromLedger;
   } catch (err) {
     console.error("Failed to get contract events:", err);
+    // Polling must observe failures to apply backoff; preserve the legacy fallback.
+    if (options.throwOnError) throw err;
     return fromLedger;
   }
 }
@@ -647,18 +800,53 @@ async function simulateContractView(
   return (sim as rpc.Api.SimulateTransactionSuccessResponse).result!.retval;
 }
 
-export async function getContractXlmBalance(): Promise<string> {
-  const entry = await server.getAccountEntry(CONTRACT_ID);
-  const stroops = BigInt(entry.balance().toString());
-  return stroopsToDisplay(stroops);
+/** Raw token balance (base units) for any account — the treasury or any other address. */
+export async function getTokenBalanceOf(tokenAddress: string, accountAddress: string): Promise<bigint> {
+  const val = await simulateContractView(tokenAddress, "balance", [
+    nativeToScVal(accountAddress, { type: "address" }),
+  ]);
+  const raw = scValToNative(val);
+  if (typeof raw === "bigint" || typeof raw === "number" || typeof raw === "string") {
+    return BigInt(raw);
+  }
+  return 0n;
 }
 
-export async function getContractUsdcBalance(): Promise<string> {
+/** Raw treasury balance (base units) for a given token. */
+export async function getTreasuryTokenBalance(
+  tokenAddress: string,
+  contractId = getActiveContractId(),
+): Promise<bigint> {
+  return getTokenBalanceOf(tokenAddress, contractId);
+}
+
+export async function getContractXlmBalance(
+  contractId = getActiveContractId(),
+): Promise<string> {
+  const xlmToken = import.meta.env.VITE_XLM_TOKEN_ADDRESS as string;
+  if (!xlmToken) return "N/A";
+  try {
+    const val = await simulateContractView(xlmToken, "balance", [
+      nativeToScVal(contractId, { type: "address" }),
+    ]);
+    const raw = scValToNative(val);
+    if (typeof raw === "bigint" || typeof raw === "number" || typeof raw === "string") {
+      return stroopsToDisplay(BigInt(raw));
+    }
+    return "0";
+  } catch {
+    return "—";
+  }
+}
+
+export async function getContractUsdcBalance(
+  contractId = getActiveContractId(),
+): Promise<string> {
   const usdcToken = import.meta.env.VITE_USDC_TOKEN_ADDRESS as string;
   if (!usdcToken) return "N/A";
   try {
     const val = await simulateContractView(usdcToken, "balance", [
-      nativeToScVal(CONTRACT_ID, { type: "address" }),
+      nativeToScVal(contractId, { type: "address" }),
     ]);
     const raw = scValToNative(val);
     if (
@@ -722,7 +910,10 @@ function parseScVal(val: unknown): unknown {
     }
   }
   try {
-    return scValToNative(val as xdr.ScVal);
+    const native = scValToNative(val as xdr.ScVal);
+    // `scValToNative` returns undefined instead of throwing for plain objects
+    // (e.g. decoded event fixtures), so fall back to the value itself.
+    return native === undefined ? val : native;
   } catch {
     return val;
   }
@@ -745,6 +936,47 @@ function formatEventTimestamp(
     return `Ledger #${ledger}`;
   }
   return "Just now";
+}
+
+export function canonicalEventKey(event: {
+  ledger?: number | string;
+  txHash?: string;
+  tx_hash?: string;
+  eventIndex?: number | string | bigint;
+  event_index?: number | string | bigint;
+}): string {
+  const ledger = Number(event?.ledger ?? 0);
+  const txHash = String(event?.txHash ?? event?.tx_hash ?? "");
+  const eventIndex = Number(event?.eventIndex ?? event?.event_index ?? 0);
+  return `${ledger}:${txHash}:${eventIndex}`;
+}
+
+export function dedupeContractEvents<T extends {
+  ledger?: number | string;
+  txHash?: string;
+  tx_hash?: string;
+  eventIndex?: number | string | bigint;
+  event_index?: number | string | bigint;
+}>(events: T[]): T[] {
+  const seen = new Set<string>();
+  return [...events]
+    .filter((event) => {
+      const key = canonicalEventKey(event);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => {
+      const ledgerDelta = Number(a.ledger ?? 0) - Number(b.ledger ?? 0);
+      if (ledgerDelta !== 0) return ledgerDelta;
+      const eventDelta =
+        Number(a.eventIndex ?? a.event_index ?? 0) -
+        Number(b.eventIndex ?? b.event_index ?? 0);
+      if (eventDelta !== 0) return eventDelta;
+      return String(a.txHash ?? a.tx_hash ?? "").localeCompare(
+        String(b.txHash ?? b.tx_hash ?? ""),
+      );
+    });
 }
 
 function resolveEventType(
@@ -809,6 +1041,13 @@ function resolveEventType(
     return "recurring_payment_disbursed";
   }
   if (
+    normFirst === "strclm" ||
+    normFirst === "streamclaim" ||
+    normFirst === "recurringstreamclaimed"
+  ) {
+    return "recurring_stream_claimed";
+  }
+  if (
     normFirst === "recurringpaymentpaused" ||
     normFirst === "recurringpaused" ||
     normFirst === "recpause" ||
@@ -862,16 +1101,17 @@ export async function getProposalEvents(
       filters: [
         {
           type: "contract",
-          contractIds: [CONTRACT_ID],
+          contractIds: [getActiveContractId()],
         },
       ],
       limit: 100,
     });
 
     const events: ProposalEvent[] = [];
+    const rawEvents = dedupeContractEvents(res.events ?? []);
 
-    if (res.events && Array.isArray(res.events)) {
-      for (const rawEv of res.events) {
+    if (rawEvents.length > 0) {
+      for (const rawEv of rawEvents) {
         try {
           const rawTopic = Array.isArray(rawEv.topic)
             ? rawEv.topic
@@ -934,7 +1174,12 @@ export async function getProposalEvents(
               eventPropId = Number(topics[1]);
             }
 
-            if (eventPropId === proposalId) {
+            // Owner-weight-change events carry no proposal id (OwnerWeightChangedEvent
+            // is { owner, old_weight, new_weight, new_total_weight }) yet they are
+            // part of a proposal's governance history, so include them in every
+            // proposal timeline interleaved chronologically with approve/revoke/execute.
+            const isWeightChange = eventType === "owner_weight_changed";
+            if (eventPropId === proposalId || isWeightChange) {
               const rawActor = String(
                 nativeValue.approver ??
                   nativeValue.executor ??
@@ -944,6 +1189,8 @@ export async function getProposalEvents(
                   nativeValue.sender ??
                   nativeValue.admin ??
                   nativeValue.owner ??
+                  nativeValue.target ??
+                  nativeValue.target_owner ??
                   "",
               );
               const actor = rawActor ? shortenAddr(rawActor) : "Unknown";
@@ -1027,7 +1274,10 @@ export async function getProposalEvents(
                 if (amount) parts.push(token ? `${amount} ${token}` : amount);
                 if (recipient) parts.push(`to ${recipient}`);
                 if (parts.length > 0) details = parts.join(" · ");
-              } else if (eventType === "recurring_payment_disbursed") {
+              } else if (
+                eventType === "recurring_payment_disbursed" ||
+                eventType === "recurring_stream_claimed"
+              ) {
                 const parts: string[] = [];
                 if (scheduleId !== undefined)
                   parts.push(`Schedule #${scheduleId}`);
@@ -1047,11 +1297,25 @@ export async function getProposalEvents(
                 if (reason) parts.push(reason);
                 if (parts.length > 0) details = parts.join(" · ");
               } else if (eventType === "owner_weight_changed") {
-                if (
-                  nativeValue.old_weight !== undefined &&
-                  nativeValue.new_weight !== undefined
-                ) {
-                  details = `Weight: ${nativeValue.old_weight} → ${nativeValue.new_weight}`;
+                const oldW =
+                  nativeValue.old_weight ??
+                  nativeValue.oldWeight ??
+                  nativeValue.previous_weight ??
+                  nativeValue.previousWeight;
+                const newW =
+                  nativeValue.new_weight ??
+                  nativeValue.newWeight ??
+                  nativeValue.weight;
+                if (oldW !== undefined && newW !== undefined) {
+                  const ownerLabel =
+                    nativeValue.owner ??
+                    nativeValue.target ??
+                    nativeValue.target_owner ??
+                    rawActor;
+                  const shortOwner = ownerLabel
+                    ? shortenAddr(String(ownerLabel))
+                    : actor;
+                  details = `${shortOwner} Weight: ${String(oldW)} → ${String(newW)}`;
                 }
               }
 
@@ -1217,7 +1481,7 @@ export async function getOwnerWeightChangeEvents(
       filters: [
         {
           type: "contract",
-          contractIds: [CONTRACT_ID],
+          contractIds: [getActiveContractId()],
         },
       ],
       limit: 100,
@@ -1331,7 +1595,7 @@ export async function getHistoricalWeightChangeEvents(): Promise<
       filters: [
         {
           type: "contract",
-          contractIds: [CONTRACT_ID],
+          contractIds: [getActiveContractId()],
         },
       ],
       limit: 100,
