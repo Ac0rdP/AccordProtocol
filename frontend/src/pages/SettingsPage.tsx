@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { LoadingState } from "../components/LoadingState";
 import {
   getContractXlmBalance,
   getContractUsdcBalance,
@@ -13,6 +14,11 @@ import {
   createUnfreezeProposal,
 } from "../lib/submit";
 import { StrKey } from "@stellar/stellar-sdk";
+import { PageState } from "../components/PageState";
+import { NotificationDestinationsPanel } from "../components/NotificationDestinationsPanel";
+import { WorkspaceBrandingPanel } from "../components/WorkspaceBrandingPanel";
+import { WorkspaceBillingPanel } from "../components/WorkspaceBillingPanel";
+import { WorkflowAutomationPanel } from "../components/WorkflowAutomationPanel";
 import type { DashboardStat } from "../types/accord";
 
 const MAX_DESCRIPTION_LEN = 300;
@@ -21,11 +27,29 @@ type SettingsPageProps = {
   stats: DashboardStat[];
   walletAddress: string | null;
   ownerAddresses: string[];
+  contractId?: string;
   onProposalSubmitted: () => void;
+  /** Forces the loading state (used by the page-state matrix tests). */
+  loading?: boolean;
+  /** Forces the error state (used by the page-state matrix tests). */
+  error?: string | null;
+  onRetry?: () => void;
 };
 
-export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalSubmitted }: SettingsPageProps) {
-  const contractId = import.meta.env.VITE_CONTRACT_ADDRESS ?? "Unknown";
+export function SettingsPage({
+  stats,
+  walletAddress,
+  ownerAddresses,
+  contractId: selectedContractId,
+  onProposalSubmitted,
+  loading = false,
+  error = null,
+  onRetry,
+}: SettingsPageProps) {
+  const contractId =
+    selectedContractId ??
+    (import.meta.env.VITE_CONTRACT_ADDRESS as string | undefined) ??
+    "Unknown";
   const network = import.meta.env.VITE_NETWORK_PASSPHRASE ?? "Unknown";
   const threshold = stats.find((stat) => stat.label === "Threshold")?.value ?? "Unknown";
 
@@ -86,14 +110,14 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
         getGuardian().catch(() => "—"),
         isFrozen().catch(() => false),
         getRoleVersion().catch(() => "v1"),
-        getRoles(walletAddress).catch(() => []),
+        getRoles(walletAddress ?? undefined).catch(() => []),
       ]);
       if (!cancelled) {
         setXlmBalance(xlm);
         setUsdcBalance(usdc);
         setGuardian(g);
         setFrozen(f);
-        setRoleVersion(rv);
+        setRoleVersion(String(rv));
         setUserRoles(roles);
         setBalanceLoading(false);
         setGuardianLoading(false);
@@ -212,6 +236,21 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
     }
   }
 
+  if (loading) {
+    return <PageState status="loading" title="Loading settings…" />;
+  }
+
+  if (error) {
+    return (
+      <PageState
+        status="error"
+        title="Could not load settings"
+        description={error}
+        onRetry={onRetry}
+      />
+    );
+  }
+
   return (
     <div className="space-y-6">
       <div>
@@ -223,7 +262,7 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
 
       <div className="space-y-4">
         <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
-          <div className="text-sm text-zinc-500 mb-2">Contract ID</div>
+          <div className="text-sm text-zinc-400 mb-2">Contract ID</div>
           <div className="flex items-center gap-2">
             <div className="font-mono text-sm text-zinc-100 break-all flex-1">{contractId}</div>
             <button
@@ -237,12 +276,12 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
         </div>
 
         <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
-          <div className="text-sm text-zinc-500 mb-2">Network</div>
+          <div className="text-sm text-zinc-400 mb-2">Network</div>
           <div className="text-sm text-zinc-100">{network}</div>
         </div>
 
         <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
-          <div className="text-sm text-zinc-500 mb-2">Threshold</div>
+          <div className="text-sm text-zinc-400 mb-2">Threshold</div>
           <div className="text-sm text-zinc-100">{threshold}</div>
         </div>
       </div>
@@ -253,11 +292,11 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
-              <p className="text-xs text-zinc-500 mb-1">Contract Role Version</p>
+              <p className="text-xs text-zinc-400 mb-1">Contract Role Version</p>
               <p className="font-mono text-sm text-zinc-100">{roleVersion}</p>
             </div>
             <div className="text-right">
-              <p className="text-xs text-zinc-500 mb-1">Connected Wallet Roles</p>
+              <p className="text-xs text-zinc-400 mb-1">Connected Wallet Roles</p>
               {rolesLoading ? (
                 <div className="h-5 w-24 bg-zinc-800 animate-pulse rounded" />
               ) : !walletAddress ? (
@@ -286,21 +325,18 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
         <h2 className="text-lg font-semibold mb-4">Guardian & Emergency Controls</h2>
 
         {guardianLoading ? (
-          <div className="space-y-3">
-            <div className="h-5 w-48 bg-zinc-800 animate-pulse rounded" />
-            <div className="h-5 w-32 bg-zinc-800 animate-pulse rounded" />
-          </div>
+          <LoadingState message="Loading guardian status…" variant="section" />
         ) : (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-xs text-zinc-500 mb-1">Current Guardian</p>
+                <p className="text-xs text-zinc-400 mb-1">Current Guardian</p>
                 <p className="font-mono text-sm text-zinc-200">
                   {guardian === "—" ? "—" : `${guardian.slice(0, 6)}...${guardian.slice(-4)}`}
                 </p>
               </div>
               <div className="text-right">
-                <p className="text-xs text-zinc-500 mb-1">Contract Status</p>
+                <p className="text-xs text-zinc-400 mb-1">Contract Status</p>
                 <span
                   className={`text-xs px-2 py-0.5 rounded-full font-mono ${
                     frozen
@@ -417,7 +453,7 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
                 type="button"
                 onClick={handleSetGuardian}
                 disabled={sgSubmitting}
-                className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white py-2.5 rounded-lg font-medium transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+                className="w-full bg-emerald-700 hover:bg-emerald-700 disabled:opacity-50 text-white py-2.5 rounded-lg font-medium transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
               >
                 {sgSubmitting ? "Submitting…" : "Create Set Guardian Proposal"}
               </button>
@@ -475,7 +511,7 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
                 type="button"
                 onClick={handleUnfreeze}
                 disabled={ufSubmitting}
-                className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white py-2.5 rounded-lg font-medium transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+                className="w-full bg-emerald-700 hover:bg-emerald-700 disabled:opacity-50 text-white py-2.5 rounded-lg font-medium transition-colors focus:ring-2 focus:ring-zinc-400 focus:outline-none"
               >
                 {ufSubmitting ? "Submitting…" : "Create Unfreeze Proposal"}
               </button>
@@ -492,24 +528,24 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
         </p>
         <div className="grid grid-cols-2 gap-4">
           <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-4">
-            <div className="text-xs text-zinc-500 mb-1">XLM Balance</div>
+            <div className="text-xs text-zinc-400 mb-1">XLM Balance</div>
             <div className="text-xl font-mono font-semibold text-zinc-100">
               {balanceLoading ? (
                 <span className="inline-block h-5 w-16 animate-pulse rounded bg-zinc-800" />
               ) : xlmBalance === "—" ? (
-                <span className="text-zinc-500">—</span>
+                <span className="text-zinc-400">—</span>
               ) : (
                 <>{xlmBalance} XLM</>
               )}
             </div>
           </div>
           <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-4">
-            <div className="text-xs text-zinc-500 mb-1">USDC Balance</div>
+            <div className="text-xs text-zinc-400 mb-1">USDC Balance</div>
             <div className="text-xl font-mono font-semibold text-zinc-100">
               {balanceLoading ? (
                 <span className="inline-block h-5 w-16 animate-pulse rounded bg-zinc-800" />
               ) : usdcBalance === "—" || usdcBalance === "N/A" ? (
-                <span className="text-zinc-500">{usdcBalance}</span>
+                <span className="text-zinc-400">{usdcBalance}</span>
               ) : (
                 <>{usdcBalance} USDC</>
               )}
@@ -517,6 +553,11 @@ export function SettingsPage({ stats, walletAddress, ownerAddresses, onProposalS
           </div>
         </div>
       </div>
+
+      <NotificationDestinationsPanel />
+      <WorkspaceBrandingPanel contractId={contractId} canEdit={Boolean(isOwner)} />
+      <WorkspaceBillingPanel contractId={contractId} canManageBilling={Boolean(isOwner)} />
+      <WorkflowAutomationPanel contractId={contractId} canManageWebhooks={Boolean(isOwner)} />
     </div>
   );
 }
