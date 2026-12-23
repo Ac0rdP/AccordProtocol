@@ -230,4 +230,22 @@ describe("AnalyticsPage", () => {
       expect.any(Number),
     );
   });
+
+  test("renders off-chain department period budgets using synthetic fixtures without touching on-chain limits", async () => {
+    mockSuccessfulLoad([]);
+
+    render(<AnalyticsPage />);
+
+    expect(screen.getByText("Department Period Budgets")).toBeInTheDocument();
+    expect(screen.getByText("25,000.00 USDC")).toBeInTheDocument();
+
+    // Adjacent period succeeds
+    fireEvent.click(screen.getByRole("button", { name: /add period budget/i }));
+    expect(screen.getAllByText("28,000.00 USDC")).toHaveLength(2);
+    await waitFor(() =>
+      expect(
+        screen.getByText("No spend data matches the selected filters."),
+      ).toBeInTheDocument(),
+    );
+  });
 });

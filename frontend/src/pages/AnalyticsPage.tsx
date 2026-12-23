@@ -34,6 +34,7 @@ import {
   type AnalyticsFilters,
   type CategoryFilter,
 } from "../lib/analytics";
+import { DepartmentBudgetsSection } from "../components/DepartmentBudgetsSection";
 
 const CATEGORY_OPTIONS: { key: CategoryFilter; label: string }[] = [
   { key: "all", label: "All Categories" },
@@ -440,6 +441,8 @@ export function AnalyticsPage() {
           </div>
         </AnalyticsSectionState>
       </div>
+
+      <DepartmentBudgetsSection proposals={state.proposals} />
     </>
   );
 }
