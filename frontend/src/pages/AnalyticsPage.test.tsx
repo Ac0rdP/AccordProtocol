@@ -218,4 +218,44 @@ describe("AnalyticsPage", () => {
       screen.getByRole("button", { name: /download pdf treasury statement/i }),
     ).toBeDisabled();
   });
+
+  test("downloads a PDF statement including the summary and flow entries", async () => {
+    mockSuccessfulLoad([
+      rawProposal({ id: 1, amount: "100", category: "Grant" }),
+    ]);
+
+    render(<AnalyticsPage />);
+    await waitFor(() => expect(screen.getByText("100.00")).toBeInTheDocument());
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /download statement/i }),
+    );
+
+    expect(savePdf).toHaveBeenCalledWith(
+      "accord-analytics-statement-all-time.pdf",
+    );
+    expect(pdfText).toHaveBeenCalledWith(
+      expect.stringContaining("Total outflow: 100.00"),
+      14,
+      expect.any(Number),
+    );
+  });
+
+  test("renders off-chain department period budgets using synthetic fixtures without touching on-chain limits", async () => {
+    mockSuccessfulLoad([]);
+
+    render(<AnalyticsPage />);
+
+    expect(screen.getByText("Department Period Budgets")).toBeInTheDocument();
+    expect(screen.getByText("25,000.00 USDC")).toBeInTheDocument();
+
+    // Adjacent period succeeds
+    fireEvent.click(screen.getByRole("button", { name: /add period budget/i }));
+    expect(screen.getAllByText("28,000.00 USDC")).toHaveLength(2);
+    await waitFor(() =>
+      expect(
+        screen.getByText("No spend data matches the selected filters."),
+      ).toBeInTheDocument(),
+    );
+  });
 });

@@ -22,6 +22,7 @@ import {
   type SpendByOwner,
   type TreasuryFlowPoint,
 } from "../lib/analytics";
+import { DepartmentBudgetsSection } from "../components/DepartmentBudgetsSection";
 import { getSavedViews, removeSavedView, saveView, type SavedView } from "../lib/savedViews";
 import {
   allocateExecutedProposal,
@@ -509,6 +510,90 @@ export function AnalyticsPage() {
         />
       </div>
 
+      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-6 mb-6">
+        <h3 className="font-semibold text-sm mb-4">Spend by Category</h3>
+        <AnalyticsSectionState
+          loading={state.loading}
+          error={state.error}
+          empty={isEmpty}
+          emptyMessage="No spend data matches the selected filters."
+          onRetry={fetchData}
+        >
+          <div className="w-full h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={spendByCategory}>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke="rgba(113, 113, 122, 0.3)"
+                />
+                <XAxis
+                  dataKey="category"
+                  stroke="#71717a"
+                  style={{ fontSize: "0.75rem" }}
+                />
+                <YAxis stroke="#71717a" style={{ fontSize: "0.75rem" }} />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: "#18181b",
+                    border: "1px solid #3f3f46",
+                    borderRadius: "0.5rem",
+                  }}
+                  labelStyle={{ color: "#e4e4e7" }}
+                />
+                <Bar dataKey="total" fill="#10b981" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </AnalyticsSectionState>
+      </div>
+
+      <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-6 mb-6">
+        <h3 className="font-semibold text-sm mb-4">
+          Treasury Outflow Over Time
+        </h3>
+        <AnalyticsSectionState
+          loading={state.loading}
+          error={state.error}
+          empty={isEmpty}
+          emptyMessage="No treasury flow data matches the selected filters."
+          onRetry={fetchData}
+        >
+          <div className="w-full h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={treasuryFlow}>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke="rgba(113, 113, 122, 0.3)"
+                />
+                <XAxis
+                  dataKey="period"
+                  stroke="#71717a"
+                  style={{ fontSize: "0.75rem" }}
+                />
+                <YAxis stroke="#71717a" style={{ fontSize: "0.75rem" }} />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: "#18181b",
+                    border: "1px solid #3f3f46",
+                    borderRadius: "0.5rem",
+                  }}
+                  labelStyle={{ color: "#e4e4e7" }}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="cumulative"
+                  stroke="#10b981"
+                  strokeWidth={2}
+                  dot={{ fill: "#10b981", r: 4 }}
+                  activeDot={{ r: 6 }}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </AnalyticsSectionState>
+      </div>
+
+      <DepartmentBudgetsSection proposals={state.proposals} />
       {/* ── Charts ────────────────────────────────────────────────── */}
       <SpendByCategoryChart
         data={spendByCategory}
