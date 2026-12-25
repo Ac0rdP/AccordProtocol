@@ -252,6 +252,22 @@ describe("AnalyticsPage", () => {
     // Adjacent period succeeds
     fireEvent.click(screen.getByRole("button", { name: /add period budget/i }));
     expect(screen.getAllByText("28,000.00 USDC")).toHaveLength(2);
+
+    // Renaming a cost center preserves earlier budget & spend assignments
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /rename engineering \(primary treasury\)/i,
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText("Edit name for cc-primary-engineering"),
+      {
+        target: { value: "Core Protocol" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(screen.getByText("18,500.00 USDC")).toBeInTheDocument();
+
     await waitFor(() =>
       expect(
         screen.getByText("No spend data matches the selected filters."),

@@ -47,4 +47,60 @@ describe("DepartmentBudgetsSection", () => {
     expect(screen.getByText("40,000.00 XLM")).toBeInTheDocument();
     expect(screen.queryByText("25,000.00 USDC")).not.toBeInTheDocument();
   });
+
+  test("creates, renames, and archives cost centers while preserving earlier assignments", () => {
+    render(<DepartmentBudgetsSection />);
+
+    // Rename Engineering (Primary Treasury) -> Core Protocol
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /rename engineering \(primary treasury\)/i,
+      }),
+    );
+    fireEvent.change(
+      screen.getByLabelText("Edit name for cc-primary-engineering"),
+      {
+        target: { value: "Core Protocol" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /Renamed center cc-primary-engineering to "Core Protocol" with earlier assignments preserved/i,
+    );
+    // Earlier Q1 & Q2 budgets and spent amounts stay preserved under the new name
+    expect(screen.getByText("18,500.00 USDC")).toBeInTheDocument();
+    expect(screen.getByText("25,000.00 USDC")).toBeInTheDocument();
+
+    // Archive Grants and verify archived centers can be inspected and restored
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /archive grants \(primary treasury\)/i,
+      }),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /Archived "Grants" \(cc-primary-grants\)/i,
+    );
+    // Existing Grants budget stays auditable in the table
+    expect(screen.getByText("Over Budget (108.0%)")).toBeInTheDocument();
+
+    // Show archived centers reveals Legacy Events and Grants, and allows restoring Grants
+    fireEvent.click(screen.getByLabelText(/show archived centers/i));
+    expect(screen.getByText("Legacy Events")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /restore grants \(primary treasury\)/i,
+      }),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /Restored "Grants" \(cc-primary-grants\)/i,
+    );
+
+    // Creating a duplicate cost center name is rejected
+    fireEvent.change(screen.getByLabelText("New Center Name"), {
+      target: { value: "Core Protocol" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add cost center/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/already exists/i);
+  });
 });
