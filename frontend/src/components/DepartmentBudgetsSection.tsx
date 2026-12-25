@@ -15,6 +15,13 @@ import {
   type BudgetStatus,
   type CostCenter,
   type DepartmentSpendRecord,
+  DEFAULT_TREASURY_ID,
+  proposalsToDepartmentSpend,
+  removePeriodBudget,
+  setPeriodBudget,
+  SYNTHETIC_BUDGET_FIXTURES,
+  SYNTHETIC_SPEND_FIXTURES,
+  type BudgetStatus,
   type PeriodBudget,
 } from "../lib/forecast";
 
@@ -53,6 +60,9 @@ export function DepartmentBudgetsSection({
   const [syntheticSpend, setSyntheticSpend] = useState<DepartmentSpendRecord[]>(
     () => [...SYNTHETIC_SPEND_FIXTURES],
   );
+  const [budgets, setBudgets] = useState<PeriodBudget[]>(() => [
+    ...SYNTHETIC_BUDGET_FIXTURES,
+  ]);
   const [includeLiveProposals, setIncludeLiveProposals] = useState(false);
 
   const [treasuryFilter, setTreasuryFilter] = useState<string>("all");
@@ -75,6 +85,10 @@ export function DepartmentBudgetsSection({
   const [selectedCenterId, setSelectedCenterId] = useState<string>(
     SYNTHETIC_COST_CENTERS[0].id,
   );
+
+  // Off-chain planning form state
+  const [treasury, setTreasury] = useState<string>(DEFAULT_TREASURY_ID);
+  const [costCenter, setCostCenter] = useState<string>("Engineering");
   const [token, setToken] = useState<string>("USDC");
   const [periodStart, setPeriodStart] = useState<string>("2026-07-01");
   const [periodEnd, setPeriodEnd] = useState<string>("2026-09-30");
@@ -89,6 +103,9 @@ export function DepartmentBudgetsSection({
     ]);
     return ["all", ...Array.from(set).sort()];
   }, [costCenters, budgets]);
+    const set = new Set<string>(budgets.map((b) => b.treasury));
+    return ["all", ...Array.from(set).sort()];
+  }, [budgets]);
 
   const tokenOptions = useMemo(() => {
     const set = new Set<string>(budgets.map((b) => b.token));
@@ -138,6 +155,15 @@ export function DepartmentBudgetsSection({
       ...proposalsToDepartmentSpend(proposals, DEFAULT_TREASURY_ID, costCenters),
     ];
   }, [includeLiveProposals, proposals, syntheticSpend, costCenters]);
+  const spendRecords = useMemo(() => {
+    if (!includeLiveProposals || proposals.length === 0) {
+      return SYNTHETIC_SPEND_FIXTURES;
+    }
+    return [
+      ...SYNTHETIC_SPEND_FIXTURES,
+      ...proposalsToDepartmentSpend(proposals, DEFAULT_TREASURY_ID),
+    ];
+  }, [includeLiveProposals, proposals]);
 
   const utilizations = useMemo(() => {
     const filteredBudgets = budgets.filter((b) => {
@@ -221,6 +247,8 @@ export function DepartmentBudgetsSection({
         : `Restored "${res.costCenter.name}" (${res.costCenter.id}) for active planning.`,
     });
   };
+    return computeBudgetUtilizations(filteredBudgets, spendRecords);
+  }, [budgets, spendRecords, treasuryFilter, tokenFilter]);
 
   const handleAddBudget = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -251,6 +279,15 @@ export function DepartmentBudgetsSection({
       },
       costCenters,
     );
+    const parsedLimit = Number(limitInput);
+    const result = setPeriodBudget(budgets, {
+      treasury,
+      costCenter,
+      token,
+      periodStart,
+      periodEnd,
+      limit: parsedLimit,
+    });
 
     if (!result.ok) {
       setFormError(result.error);
@@ -281,6 +318,9 @@ export function DepartmentBudgetsSection({
     setBudgets([...SYNTHETIC_BUDGET_FIXTURES]);
     setSyntheticSpend([...SYNTHETIC_SPEND_FIXTURES]);
     setSelectedCenterId(SYNTHETIC_COST_CENTERS[0].id);
+    setTreasuryFilter("all");
+    setTokenFilter("all");
+    setBudgets([...SYNTHETIC_BUDGET_FIXTURES]);
   };
 
   return (
@@ -571,6 +611,13 @@ export function DepartmentBudgetsSection({
               ))
             )}
           </select>
+          <input
+            id="budget-cost-center"
+            type="text"
+            value={costCenter}
+            onChange={(e) => setCostCenter(e.target.value)}
+            className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-1.5 text-white text-sm focus:ring-2 focus:ring-zinc-400 focus:outline-none"
+          />
         </div>
         <div>
           <label

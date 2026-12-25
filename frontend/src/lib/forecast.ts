@@ -309,6 +309,12 @@ function resolveCenterIdentity(
 /**
  * Normalizes a composite key for storing and comparing budgets by
  * treasury, cost center (ID when linked, or normalized name), and token.
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const WARNING_THRESHOLD_PCT = 80;
+
+/**
+ * Normalizes a composite key for storing and comparing budgets by
+ * treasury, cost center, and token.
  */
 export function buildBudgetPairKey(
   treasury: string,
@@ -317,6 +323,8 @@ export function buildBudgetPairKey(
   costCenterId?: string,
 ): string {
   return `${treasury.trim().toLowerCase()}::${resolveCenterIdentity(costCenter, costCenterId)}::${token.trim().toUpperCase()}`;
+): string {
+  return `${treasury.trim().toLowerCase()}::${costCenter.trim().toLowerCase()}::${token.trim().toUpperCase()}`;
 }
 
 /**
@@ -417,6 +425,7 @@ export function validateBudgetInput(
   const id =
     input.id?.trim() ||
     `budget-${slugify(treasury)}-${slugify(costCenter)}-${token.toLowerCase()}-${input.periodStart}-${input.periodEnd}`;
+    `budget-${treasury.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${costCenter.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${token.toLowerCase()}-${input.periodStart}-${input.periodEnd}`;
 
   return {
     ok: true,
@@ -476,6 +485,7 @@ export function setPeriodBudget(
     }
   }
 
+  const candidate = validated.budget;
   const candidateKey = buildBudgetPairKey(
     candidate.treasury,
     candidate.costCenter,
@@ -500,6 +510,8 @@ export function setPeriodBudget(
           candidate.token,
         );
     if (recordKey !== candidateKey && !sameUnlinkedName) continue;
+    );
+    if (recordKey !== candidateKey) continue;
 
     if (
       periodsOverlap(
@@ -567,6 +579,7 @@ export class DepartmentBudgetStore {
         b.token,
         b.costCenterId,
       );
+      const key = buildBudgetPairKey(b.treasury, b.costCenter, b.token);
       const list = this.buckets.get(key) ?? [];
       list.push(b);
       this.buckets.set(key, list);
@@ -584,6 +597,7 @@ export class DepartmentBudgetStore {
         b.token,
         b.costCenterId,
       );
+      const key = buildBudgetPairKey(b.treasury, b.costCenter, b.token);
       const list = this.buckets.get(key) ?? [];
       list.push(b);
       this.buckets.set(key, list);
@@ -598,6 +612,8 @@ export class DepartmentBudgetStore {
     costCenterId?: string,
   ): PeriodBudget[] {
     const key = buildBudgetPairKey(treasury, costCenter, token, costCenterId);
+  ): PeriodBudget[] {
+    const key = buildBudgetPairKey(treasury, costCenter, token);
     return [...(this.buckets.get(key) ?? [])];
   }
 
@@ -671,6 +687,7 @@ export function proposalsToDepartmentSpend(
       treasury,
       ...(matchedCenter ? { costCenterId: matchedCenter.id } : {}),
       costCenter: matchedCenter ? matchedCenter.name : mappedName,
+      costCenter: mapProposalCategoryToCostCenter(p.category),
       token: p.token.toUpperCase(),
       amount,
       date,
@@ -708,6 +725,8 @@ function spendMatchesBudgetCenter(
  * Computes spending, remaining allowance, and status for each period budget
  * against matching (treasury, costCenter/costCenterId, token) spend records inside the period.
  * When costCenters are provided, resolves each budget's display name from its stable ID.
+ * Computes spending, remaining allowance, and status for each period budget
+ * against matching (treasury, costCenter, token) spend records inside the period.
  */
 export function computeBudgetUtilizations(
   budgets: readonly PeriodBudget[],
@@ -726,6 +745,13 @@ export function computeBudgetUtilizations(
       ? { ...rawBudget, costCenter: resolvedCenter.name }
       : rawBudget;
 
+): BudgetUtilization[] {
+  return budgets.map((budget) => {
+    const budgetKey = buildBudgetPairKey(
+      budget.treasury,
+      budget.costCenter,
+      budget.token,
+    );
     const startMs = parseIsoDateUtc(budget.periodStart);
     const endMs = parseIsoDateUtc(budget.periodEnd);
 
@@ -733,6 +759,12 @@ export function computeBudgetUtilizations(
     if (startMs !== null && endMs !== null) {
       for (const record of spendRecords) {
         if (!spendMatchesBudgetCenter(budget, record)) continue;
+        const recordKey = buildBudgetPairKey(
+          record.treasury,
+          record.costCenter,
+          record.token,
+        );
+        if (recordKey !== budgetKey) continue;
 
         const dateMs = parseIsoDateUtc(record.date);
         if (dateMs === null) continue;
